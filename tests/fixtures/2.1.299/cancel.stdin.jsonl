@@ -1,0 +1,4 @@
+{"type":"user","uuid":"cf032b31-8d41-4d48-a005-899148ee0f22","message":{"role":"user","content":"Write a marker."}}
+{"type":"control_request","request_id":"interrupt-2","request":{"subtype":"interrupt"}}
+{"type":"control_response","response":{"subtype":"success","request_id":"914160d3-d2e9-4ea2-b787-c2d2eddcab9e","response":{"behavior":"allow","updatedInput":{"file_path":"marker.txt","content":"Local marker.\n"}}}}
+{"type":"user","uuid":"ebf84483-ec27-4f9c-9e24-c75682acc27a","message":{"role":"user","content":"After cancel."}}

@@ -1,0 +1,7 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"initialize-0","response":{"commands":[{"name":"clear","aliases":["reset","new"],"builtin":true},{"name":"compact","builtin":true}],"agents":[{"name":"general-purpose"}],"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","supportsEffort":true},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet","supportsEffort":true}],"output_style":"default","claude_code_version":"2.1.299","current_permission_mode":"default","session_state":"idle","capabilities":["ui_surface_v1"]},"pending_permission_requests":[],"pending_user_dialog_requests":[]}}
+{"type":"control_response","response":{"subtype":"success","request_id":"get_context_usage-1","response":{"totalTokens":2428,"maxTokens":1000000,"percentage":0,"model":"claude-opus-5-5","autoCompactThreshold":967000,"isAutoCompactEnabled":true}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"mcp_status-2","response":{"mcpServers":[]}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"set_permission_mode-4","response":{"mode":"default"}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"interrupt-5","response":{"still_queued":[]}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"set_model-3"}}
+{"type":"control_response","response":{"subtype":"error","request_id":"probe_unknown-6","error":"Unsupported control request subtype: probe_unknown"}}

@@ -12,4 +12,4 @@ esac
 # Pass import settings on the command line so stable `rustfmt` accepts them.
 cargo fmt -- --config group_imports=StdExternalCrate,imports_granularity=Crate "$@"
 nixfmt "$@" flake.nix
-prettier "$mode" ./*.md .github/workflows/ci.yml
+prettier "$mode" ./*.md tests/fixtures/*/*.md .github/workflows/ci.yml

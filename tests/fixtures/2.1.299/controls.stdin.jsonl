@@ -1,0 +1,7 @@
+{"type":"control_request","request_id":"initialize-0","request":{"subtype":"initialize"}}
+{"type":"control_request","request_id":"get_context_usage-1","request":{"subtype":"get_context_usage"}}
+{"type":"control_request","request_id":"mcp_status-2","request":{"subtype":"mcp_status"}}
+{"type":"control_request","request_id":"set_model-3","request":{"subtype":"set_model","model":"sonnet"}}
+{"type":"control_request","request_id":"set_permission_mode-4","request":{"subtype":"set_permission_mode","mode":"default"}}
+{"type":"control_request","request_id":"interrupt-5","request":{"subtype":"interrupt"}}
+{"type":"control_request","request_id":"probe_unknown-6","request":{"subtype":"probe_unknown"}}
