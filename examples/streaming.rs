@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Set `anthropic_api_key` in the TOML file. Enter messages line by line and
-//! press Ctrl+D (EOF) to exit.
+//! press Ctrl+D (EOF) to exit. Displayed fragments are provisional: a later
+//! error can invalidate the reply, in which case it never enters history.
 
 use std::{
     env,
@@ -16,8 +17,8 @@ use std::{
 };
 
 use claus::{
-    Api, MessagesRequestBuilder,
-    anthropic::{Content, Delta, Message, Role, StreamEvent},
+    Api, MessagesRequestBuilder, ResponseError,
+    anthropic::{Content, Delta, Message, Role, StopReason, StreamEvent},
     deserialize_event,
 };
 use eventsource_stream2::Eventsource;
@@ -96,6 +97,9 @@ async fn stream_reply(response: Response) -> Result<Message, Box<dyn Error>> {
     while let Some(event) = events.try_next().await? {
         let (index, mut text) = match deserialize_event(event.data.as_bytes())? {
             StreamEvent::MessageStart { message, .. } => {
+                if message.stop_reason == Some(StopReason::SchemaEnforcementFailed) {
+                    return Err(ResponseError::SchemaEnforcementFailed.into());
+                }
                 if reply.replace(message).is_some() {
                     return Err("unexpected second message_start".into());
                 }
@@ -132,6 +136,10 @@ async fn stream_reply(response: Response) -> Result<Message, Box<dyn Error>> {
                 continue;
             }
             StreamEvent::MessageDelta { delta, .. } => {
+                if delta.stop_reason == Some(StopReason::SchemaEnforcementFailed) {
+                    writeln!(stdout)?;
+                    return Err(ResponseError::SchemaEnforcementFailed.into());
+                }
                 reply.as_mut().ok_or("missing message_start")?.update(delta);
                 continue;
             }
