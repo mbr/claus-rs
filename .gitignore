@@ -1,4 +1,8 @@
-# Configuration files with API keys
+# Local configuration and credentials
+.env
 config.toml
-target/
-result
+
+/.direnv/
+/result
+/result-*
+/target/

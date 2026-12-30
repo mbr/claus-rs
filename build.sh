@@ -1,8 +1,8 @@
 #!/bin/sh
+set -eu
 
-set -e
+cd "$(dirname "$0")"
 
-cargo build
-cargo build --example assistant --features=reqwest-blocking
-cargo build --example simple_chat --features=reqwest-blocking
-cargo build --example streaming --features=reqwest
+cargo build --locked --features cli
+cargo build --locked --example streaming --features reqwest
+cargo build --locked --example assistant --example simple_chat --features reqwest-blocking

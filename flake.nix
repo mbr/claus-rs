@@ -1,6 +1,6 @@
 {
   inputs = {
-    nixpkgs.url = "nixpkgs/nixos-25.11";
+    nixpkgs.url = "nixpkgs/nixos-26.11";
     fenix = {
       url = "fenix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -19,8 +19,9 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-
-        toolchain = fenix.packages.${system}.stable.withComponents [
+        stable = fenix.packages.${system}.stable;
+        buildToolchain = stable.minimalToolchain;
+        devToolchain = stable.withComponents [
           "cargo"
           "clippy"
           "rust-analyzer"
@@ -28,53 +29,54 @@
           "rustc"
           "rustfmt"
         ];
-
         platform = pkgs.makeRustPlatform {
-          cargo = toolchain;
-          rustc = toolchain;
+          cargo = buildToolchain;
+          rustc = buildToolchain;
         };
-
         cargoToml = pkgs.lib.importTOML ./Cargo.toml;
       in
       {
-        packages.default = platform.buildRustPackage rec {
+        packages.default = platform.buildRustPackage {
           pname = cargoToml.package.name;
-          version = cargoToml.package.version;
-          description = cargoToml.package.description;
-
-          buildInputs = with pkgs; [ openssl ];
-          nativeBuildInputs = with pkgs; [ pkg-config ];
-
+          inherit (cargoToml.package) version;
           src = pkgs.lib.cleanSource ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          buildFeatures = [ "cli" ];
 
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-          };
-
-          # Build only the library and the pretty_print example
-          cargoBuildFlags = [
-            "--lib"
-            "--example"
-            "pretty_print"
+          # Avoid runtime references from embedded toolchain source paths.
+          RUSTFLAGS = "--remap-path-prefix=${buildToolchain}=/rustc";
+          buildInputs = [ pkgs.aws-lc ];
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          nativeCheckInputs = [
+            pkgs.nixfmt
+            pkgs.prettier
+            stable.clippy
+            stable.rustfmt
           ];
 
-          postInstall = ''
-            install -Dm755 target/*/release/examples/pretty_print $out/bin/claus-pretty-print
+          checkPhase = ''
+            runHook preCheck
+            # Rustls initializes the system verifier even for offline client tests.
+            export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+            ./check.sh
+            ./test.sh
+            runHook postCheck
           '';
+
+          postInstall = ''
+            mkdir -p "$out/share"
+            cp -r target/doc "$out/share/doc"
+          '';
+
+          meta = {
+            inherit (cargoToml.package) description;
+            mainProgram = "claus-pretty-print";
+          };
         };
 
         devShells.default = pkgs.mkShell {
           inputsFrom = [ self.packages.${system}.default ];
-          buildInputs = [ pkgs.nixfmt-rfc-style ];
-        };
-
-        packages.docker = pkgs.dockerTools.buildImage {
-          name = cargoToml.package.name;
-          tag = cargoToml.package.version;
-
-          config = {
-            Cmd = [ "${self.packages.${system}.default}/bin/${cargoToml.package.name}" ];
-          };
+          packages = [ devToolchain ];
         };
       }
     );

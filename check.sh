@@ -1,14 +1,14 @@
 #!/bin/sh
+set -eu
 
-set -e
-
-export RUSTFLAGS="-D warnings"
+cd "$(dirname "$0")"
 
 ./format.sh --check
-cargo check
-cargo check --all-features
-cargo clippy
-cargo clippy --all-features --tests
-cargo clippy --example assistant --features=reqwest-blocking
-cargo clippy --example simple_chat --features=reqwest-blocking
-cargo clippy --example streaming --features=reqwest
+cargo clippy --locked --all-targets -- -D warnings
+for feature in cli reqwest reqwest-blocking uuid; do
+    cargo clippy --locked --all-targets --features "$feature" -- -D warnings
+done
+cargo clippy --locked --all-targets --all-features -- -D warnings
+export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings"
+cargo doc --locked --no-deps
+cargo doc --locked --all-features --no-deps

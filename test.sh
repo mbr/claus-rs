@@ -1,5 +1,8 @@
 #!/bin/sh
+set -eu
 
-set -e
+cd "$(dirname "$0")"
 
-exec cargo test --all-features
+cargo test --locked
+cargo test --locked --all-features --all-targets
+cargo test --locked --all-features --doc
