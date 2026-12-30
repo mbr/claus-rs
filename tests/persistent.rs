@@ -1,20 +1,20 @@
-//! Replay isolated CLI captures through the public API without a subprocess.
+//! Exercises the public wire codec against offline CLI captures.
 
-use std::{collections::BTreeMap, process::Output};
+use std::process::Output;
 
 use claus::{
     anthropic::{Content, Delta, StreamEvent, ToolResultContent},
     claudio::{
         PermissionMode,
-        control::{
-            ControlRequest, Decision, HostRequest, Request, Response, Success, encode_decision,
-            encode_error,
-        },
+        control::{Decision, HostRequest, Request, Response, Success},
         protocol::{
-            CommandState, InputMessage, OutputMessage, Record, RunError, parse_line, parse_output,
+            InputMessage, OutputMessage,
+            OutputMessage::{
+                Assistant, ControlCancelRequest, ControlRequest, ControlResponse, Result as Turn,
+                User,
+            },
+            Prompt, Record, RunError, parse_line, parse_output,
         },
-        session::{Event, Session, SessionError},
-        system::SystemMessage,
     },
 };
 use serde_json::{Value, json};
@@ -26,11 +26,17 @@ macro_rules! capture {
     };
 }
 
-/// Decodes an individual record, deliberately without any live state.
+/// Checks framing before comparing JSON independently of field order.
+fn wire(input: InputMessage) -> Value {
+    let line = input.encode().expect("encoded input");
+    let body = line.strip_suffix('\n').expect("terminating LF");
+    assert!(!body.contains(['\n', '\r']));
+    serde_json::from_str(body).expect("JSON record")
+}
+
+/// Decodes a single captured record.
 fn decode(line: &str) -> OutputMessage {
-    parse_line(line)
-        .expect("nonblank record")
-        .expect("valid record")
+    parse_line(line).expect("record").expect("valid JSON")
 }
 
 /// Treats the end of a capture as a clean process exit.
@@ -42,84 +48,77 @@ fn finished(text: &str) -> Result<Vec<OutputMessage>, RunError> {
     })
 }
 
-/// Identical text does not imply a duplicate submission, even within a session.
-#[test]
-fn replay_links_commands_not_prompts() {
-    let input: Vec<Value> = capture!("turns.stdin")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("prompt"))
-        .collect();
-    assert_eq!(input[0]["message"], input[1]["message"]);
-    assert_ne!(input[0]["uuid"], input[1]["uuid"]);
-    let mut turn = 0;
-    let mut partial = String::new();
-    let mut signature = String::new();
-    let mut replays = 0;
-    let mut results = 0;
-    let mut starts = 0;
-    for message in finished(capture!("turns")).expect("trailing lifecycle after both turns") {
-        let uuid = input[turn]["uuid"].as_str().expect("command ID");
-        match message {
-            OutputMessage::CommandLifecycle(change) => {
-                assert_eq!(change.command_uuid, uuid);
-                assert_ne!(change.envelope.uuid.as_deref(), Some(uuid));
-                if change.state == CommandState::Completed {
-                    turn += 1;
-                    assert_eq!(results, turn);
-                    partial.clear();
-                }
-            }
-            OutputMessage::System(SystemMessage::Init(_)) => starts += 1,
-            OutputMessage::User(user) if user.is_replay => {
-                assert_eq!(user.envelope.uuid.as_deref(), Some(uuid));
-                replays += 1;
-            }
-            OutputMessage::StreamEvent(event) => match event.event {
-                StreamEvent::ContentBlockDelta {
-                    delta: Delta::TextDelta { text },
-                    ..
-                } => partial.push_str(&text),
-                StreamEvent::ContentBlockDelta {
-                    delta: Delta::SignatureDelta { signature: data },
-                    ..
-                } => signature.push_str(&data),
-                _ => {}
-            },
-            OutputMessage::Assistant(assistant) => {
-                for block in assistant.message.content {
-                    match block {
-                        Content::Thinking {
-                            signature: Some(data),
-                            ..
-                        } => assert_eq!(data, signature),
-                        Content::Text { text, .. } => assert_eq!(text, partial),
-                        _ => panic!("expected signed thinking or text"),
-                    }
-                }
-            }
-            OutputMessage::Result(result) => {
-                assert_eq!(result.envelope.user_message_uuid.as_deref(), Some(uuid));
-                assert_eq!(result.result.as_deref(), Some(partial.as_str()));
-                assert!(
-                    result
-                        .model_usage
-                        .values()
-                        .any(|usage| usage.cost_usd.is_some())
-                );
-                results += 1;
-            }
-            _ => {}
-        }
+/// Extracts a typed content delta from a single output record.
+fn delta(message: &OutputMessage) -> Option<&Delta> {
+    if let OutputMessage::StreamEvent(update) = message
+        && let StreamEvent::ContentBlockDelta { delta, .. } = &update.event
+    {
+        return Some(delta);
     }
-    assert_eq!((turn, replays, starts, results), (2, 2, 2, 2));
-    assert!(!signature.is_empty());
+    None
 }
 
-/// Rebinds only the opaque IDs when comparing generated records with a capture.
+/// Identical prompts replay with distinct UUIDs, and signed thinking survives.
 #[test]
-fn pipelined_controls_complete_in_reply_order() {
-    let mut session = Session::default();
-    let mut ids = BTreeMap::new();
+fn turns_preserve_replay_ids_and_signatures() {
+    let messages = finished(capture!("turns")).expect("two turns");
+    let mut inputs = capture!("turns.stdin").lines();
+    let mut streamed = String::new();
+    let mut signed = None;
+    for message in &messages {
+        if let User(user) = message {
+            assert!(user.is_replay);
+            let prompt = inputs.next().expect("submitted prompt");
+            let input: Value = serde_json::from_str(prompt).expect("prompt");
+            assert_eq!(user.envelope.uuid.as_deref(), input["uuid"].as_str());
+        }
+        if let Some(Delta::SignatureDelta { signature }) = delta(message) {
+            streamed.push_str(signature);
+        }
+        if let Assistant(reply) = message
+            && let [Content::Thinking { signature, .. }] = reply.message.content.as_slice()
+        {
+            signed = signature.as_ref();
+        }
+    }
+    assert!(inputs.next().is_none());
+    assert!(!streamed.is_empty());
+    assert_eq!(signed, Some(&streamed));
+}
+
+/// Resuming reuses the session ID but not the prompt UUID.
+#[test]
+fn resume_replays_only_the_new_prompt() {
+    let [first, next] = [capture!("create"), capture!("resume")].map(|text| {
+        let messages = finished(text).expect("complete turn");
+        let [_, _, User(user), Assistant(_), Turn(_), _] = messages.as_slice() else {
+            panic!("replay")
+        };
+        assert!(user.is_replay);
+        user.envelope.clone()
+    });
+    assert_eq!(first.session_id, next.session_id);
+    assert_ne!(first.uuid, next.uuid);
+}
+
+/// Re-encoding a replay preserves its image but omits output-only metadata.
+#[test]
+fn prompt_preserves_content_and_uuid() {
+    let User(user) = decode(capture!("image")) else {
+        panic!("image replay")
+    };
+    let prompt = Prompt::with_content(user.message.content).with_uuid("prompt");
+    let input = wire(InputMessage::User(prompt));
+    let replay: Value = serde_json::from_str(capture!("image")).expect("image record");
+    assert_eq!(input["type"], "user");
+    assert_eq!(input["uuid"], "prompt");
+    assert_eq!(input["message"], replay["message"]);
+    assert!(input.get("isReplay").is_none());
+}
+
+/// Host requests carry caller-supplied IDs and the CLI's control spellings.
+#[test]
+fn requests_match_captured_stdin() {
     let requests = [
         HostRequest::Initialize,
         HostRequest::GetContextUsage,
@@ -133,282 +132,158 @@ fn pipelined_controls_complete_in_reply_order() {
         HostRequest::Interrupt,
     ];
     for (request, line) in requests.into_iter().zip(capture!("controls.stdin").lines()) {
-        let sent = session.request(request).expect("outbound control");
-        let mut expected: Value = serde_json::from_str(line).expect("recorded host request");
-        let key = expected["request_id"].as_str().expect("wire ID").to_owned();
-        expected["request_id"] = json!(sent.request_id);
+        let expected: Value = serde_json::from_str(line).expect("captured request");
+        let id = expected["request_id"].as_str().expect("wire ID");
+        assert_eq!(wire(InputMessage::request(id, request)), expected);
+    }
+}
+
+/// The interrupt reply precedes the earlier model change's empty acknowledgement.
+#[test]
+fn out_of_order_replies_and_errors_keep_their_ids() {
+    let mut replies = capture!("controls").lines().map(|line| match decode(line) {
+        ControlResponse(reply) => reply.response,
+        _ => panic!("control reply"),
+    });
+    let interrupt = replies.nth(4).expect("interrupt reply");
+    assert_eq!(interrupt.request_id(), "interrupt-5");
+    let model = replies.next().expect("model reply");
+    assert_eq!(model.request_id(), "set_model-3");
+    let Response::Success { response, .. } = model else {
+        panic!("model acknowledgement")
+    };
+    let request = HostRequest::SetModel {
+        model: "sonnet".into(),
+    };
+    assert!(matches!(
+        request.decode_success(response),
+        Ok(Success::SetModel { model: None })
+    ));
+    let failed = replies.next().expect("unsupported request reply");
+    assert_eq!(failed.request_id(), "probe_unknown-6");
+    assert!(matches!(failed, Response::Error { error, .. } if error.contains("probe_unknown")));
+}
+
+/// The CLI cancels a stale approval instead of echoing the late decision.
+#[test]
+fn permission_echoes_and_cancellations_match_the_request() {
+    for (text, allow) in [
+        (capture!("allow"), true),
+        (capture!("deny"), false),
+        (capture!("cancel"), true),
+    ] {
+        let mut lines = text.lines();
+        let mut fragments = String::new();
+        let request = loop {
+            let message = decode(lines.next().expect("permission request"));
+            if let ControlRequest(request) = message {
+                break request;
+            }
+            if let Some(Delta::InputJsonDelta { partial_json }) = delta(&message) {
+                fragments.push_str(partial_json);
+            }
+        };
+        let Request::CanUseTool(tool) = request.request else {
+            panic!("tool approval")
+        };
+        let line = lines.next().expect("echo or cancel");
+        let expected: Value = serde_json::from_str(line).expect("control record");
+        if let ControlCancelRequest(cancel) = decode(line) {
+            assert_eq!(cancel.request_id, request.request_id);
+            assert_eq!(wire(InputMessage::cancel(cancel.request_id)), expected);
+            let late = capture!("cancel.stdin").lines().nth(2).expect("late allow");
+            let ControlResponse(reply) = decode(late) else {
+                panic!("late decision")
+            };
+            assert_eq!(reply.request_id(), request.request_id);
+            continue;
+        }
+        let input: Value = serde_json::from_str(&fragments).expect("split tool input");
+        assert_eq!(input, json!(tool.input));
+        let decision = if allow {
+            Decision::AllowOnce { input: tool.input }
+        } else {
+            Decision::Deny {
+                message: "Not approved.".into(),
+            }
+        };
         assert_eq!(
-            serde_json::from_str::<Value>(&sent.line).expect("encoded"),
+            wire(InputMessage::decision(request.request_id, decision)),
             expected
         );
-        ids.insert(key, sent.request_id);
-    }
-    let mut operations = Vec::new();
-    for line in capture!("controls").lines() {
-        let mut message = decode(line);
-        let OutputMessage::ControlResponse(reply) = &mut message else {
-            panic!("reply")
+        let User(user) = decode(lines.next().expect("tool output")) else {
+            panic!("tool result")
         };
-        if let Response::Success { request_id, .. } = &mut reply.response {
-            *request_id = ids[request_id].clone();
-            let Event::Replied { reply, .. } = session.receive(&message).expect("correlated")
-            else {
-                panic!("missing correlation")
-            };
-            operations.push(reply);
+        let result = user.tool_results().next().expect("tool result");
+        assert_eq!(result.tool_use_id, tool.tool_use_id);
+        assert_eq!(result.is_error.unwrap_or_default(), !allow);
+    }
+}
+
+/// An interrupt acknowledgement and a later success do not hide a failed turn.
+#[test]
+fn interrupted_runs_preserve_both_results() {
+    for (text, queued) in [
+        (capture!("interrupt"), false),
+        (capture!("queued"), true),
+        (capture!("cancel"), false),
+    ] {
+        let Err(RunError::ResultError {
+            messages, invalid, ..
+        }) = finished(text)
+        else {
+            panic!("interrupted turn")
+        };
+        assert!(invalid.is_none());
+        let events: Vec<_> = messages
+            .iter()
+            .filter(|m| matches!(m, ControlResponse(_) | Turn(_)))
+            .collect();
+        let [ControlResponse(ack), Turn(first), Turn(next)] = events.as_slice() else {
+            panic!("interrupt reply followed by two results")
+        };
+        assert!(first.is_error() && !next.is_error());
+        let Response::Success { response, .. } = &ack.response else {
+            panic!("interrupt acknowledgement")
+        };
+        let Ok(Success::Interrupt { still_queued }) =
+            HostRequest::Interrupt.decode_success(response.clone())
+        else {
+            panic!("interrupt payload")
+        };
+        assert_eq!(still_queued.len(), usize::from(queued));
+        if queued {
+            assert_eq!(still_queued, next.envelope.user_message_uuids);
         }
-        assert!(matches!(
-            session.receive(&message),
-            Ok(Event::Unmatched { .. })
-        ));
-    }
-    assert!(matches!(
-        operations.as_slice(),
-        [
-            Success::Initialize(_),
-            Success::GetContextUsage(_),
-            Success::McpStatus { .. },
-            Success::SetPermissionMode { .. },
-            Success::Interrupt { .. },
-            Success::SetModel
-        ]
-    ));
-    assert!(session.disconnect().is_empty());
-}
-
-/// Compares a response with its wire echo, not with the success of the turn.
-#[test]
-fn permission_decisions_and_tool_execution_are_distinct() {
-    for (capture, allow) in [(capture!("allow"), true), (capture!("deny"), false)] {
-        let mut session = Session::default();
-        let mut fragments = String::new();
-        let mut decision = None;
-        let mut observed = false;
-        for message in finished(capture).expect("completed turn") {
-            let event = session.receive(&message).expect("valid exchange");
-            match (message, event) {
-                (OutputMessage::StreamEvent(update), _) => {
-                    if let StreamEvent::ContentBlockDelta {
-                        delta: Delta::InputJsonDelta { partial_json },
-                        ..
-                    } = update.event
-                    {
-                        fragments.push_str(&partial_json);
-                    }
-                }
-                (OutputMessage::ControlRequest(request), Event::Requested(pending)) => {
-                    let Request::CanUseTool(tool) = request.request else {
-                        panic!("approval")
-                    };
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&fragments).expect("split input"),
-                        json!(tool.input)
-                    );
-                    let answer = if allow {
-                        Decision::AllowOnce { input: tool.input }
-                    } else {
-                        Decision::Deny {
-                            message: "Not approved.".into(),
-                        }
-                    };
-                    decision = Some(session.answer(&pending, answer).expect("first answer"));
-                    assert!(matches!(
-                        session.reject(&pending, "late"),
-                        Err(SessionError::Stale)
-                    ));
-                }
-                (OutputMessage::ControlResponse(reply), Event::Unmatched { .. }) => {
-                    let line = decision.take().expect("sent before echo");
-                    let encoded: Value = serde_json::from_str(&line).expect("decision");
-                    let Response::Success {
-                        request_id,
-                        response,
-                        ..
-                    } = reply.response
-                    else {
-                        panic!("successful exchange")
-                    };
-                    assert_eq!(encoded["response"]["request_id"], request_id);
-                    assert_eq!(encoded["response"]["response"], json!(response));
-                }
-                (OutputMessage::User(user), _) => {
-                    for result in user.tool_results() {
-                        assert_eq!(result.is_error.unwrap_or_default(), !allow);
-                        observed = true;
-                    }
-                }
-                (OutputMessage::Result(result), _) => {
-                    assert_eq!(result.permission_denials.is_empty(), allow);
-                    assert!(!result.is_error());
-                }
-                _ => {}
-            }
-        }
-        assert!(observed && decision.is_none() && session.disconnect().is_empty());
     }
 }
 
-/// Cancellation, EOF and new processes all invalidate old approval handles.
+/// An earlier success cannot complete a second command already in the queue.
 #[test]
-fn stale_approvals_never_authorize_another_call() {
-    let mut session = Session::default();
-    let mut frames = capture!("cancel").lines().map(decode);
-    let request = frames
-        .find(|frame| matches!(frame, OutputMessage::ControlRequest(_)))
-        .expect("request");
-    let Event::Requested(previous) = session.receive(&request).expect("live request") else {
-        panic!("pending")
+fn truncated_queued_turn_is_incomplete() {
+    let lines: Vec<_> = capture!("turns").lines().take(22).collect();
+    let [first, .., result, completed, queued] = lines.as_slice() else {
+        panic!("first turn followed by a queued prompt")
     };
-    let cancel = frames.next().expect("cancellation");
+    let truncated = [*first, *queued, *result, *completed].join("\n");
     assert!(matches!(
-        session.receive(&cancel),
-        Ok(Event::Cancelled { .. })
-    ));
-    let Event::Requested(current) = session.receive(&request).expect("new occurrence") else {
-        panic!("pending")
-    };
-    assert!(matches!(
-        session.answer(
-            &previous,
-            Decision::AllowOnce {
-                input: Default::default()
-            }
-        ),
-        Err(SessionError::Stale)
-    ));
-    let outstanding = session.request(HostRequest::Interrupt).expect("request");
-    let unresolved = session.disconnect();
-    assert_eq!(unresolved.received, [current.request_id()]);
-    assert!(unresolved.sent.contains_key(&outstanding.request_id));
-    let mut next = Session::default();
-    let Event::Requested(fresh) = next.receive(&request).expect("independent process") else {
-        panic!("expected a fresh request");
-    };
-    assert!(matches!(
-        next.reject(&current, "late"),
-        Err(SessionError::Stale)
-    ));
-    assert!(matches!(
-        next.receive(&request),
-        Err(SessionError::AmbiguousId)
-    ));
-    assert!(matches!(
-        next.reject(&fresh, "ambiguous"),
-        Err(SessionError::Stale)
-    ));
-}
-
-/// Echoes, cancellations and delayed replies cannot settle an unrelated request.
-#[test]
-fn host_requests_are_retired_once_in_their_own_direction() {
-    let mut session = Session::default();
-    let first = session.request(HostRequest::Interrupt).expect("first");
-    let second = session.request(HostRequest::Interrupt).expect("second");
-    let cancel = decode(&session.cancel(&first.request_id).expect("withdraw"));
-    let echo = encode_decision(
-        &second.request_id,
-        &Decision::Deny {
-            message: "no".into(),
-        },
-    )
-    .expect("decision");
-    let late = encode_error(&first.request_id, "late").expect("late reply");
-    for frame in [cancel, decode(&echo), decode(&late)] {
-        assert!(matches!(
-            session.receive(&frame),
-            Ok(Event::Unmatched { .. })
-        ));
-    }
-    let error = decode(&encode_error(&second.request_id, "unsupported").expect("reply"));
-    assert!(
-        matches!(session.receive(&error), Err(SessionError::Rejected { request_id }) if request_id == second.request_id)
-    );
-    assert!(matches!(
-        session.receive(&error),
-        Ok(Event::Unmatched { .. })
-    ));
-    assert!(session.disconnect().is_empty());
-}
-
-/// An earlier result cannot settle an already queued follow-up.
-#[test]
-fn queued_commands_are_checked_individually_at_eof() {
-    let capture = capture!("queued")
-        .lines()
-        .take(7)
-        .map(|line| {
-            let mut frame: Value = serde_json::from_str(line).expect("valid capture");
-            if frame["type"] == "result" {
-                frame["is_error"] = json!(false);
-                frame["subtype"] = json!("success");
-            }
-            frame.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(matches!(
-        finished(&capture),
+        finished(&truncated),
         Err(RunError::MissingResult { .. })
     ));
 }
 
-/// An acknowledgement does not clear a command the CLI still has queued.
-#[test]
-fn interrupt_is_not_a_completion_barrier() {
-    for capture in [
-        capture!("interrupt"),
-        capture!("queued"),
-        capture!("cancel"),
-    ] {
-        let Err(RunError::ResultError { messages, .. }) = finished(capture) else {
-            panic!("interrupted turn")
-        };
-        let mut queued = Vec::new();
-        let mut outcomes = Vec::new();
-        for message in messages {
-            match message {
-                OutputMessage::ControlResponse(reply) => {
-                    let Response::Success { response, .. } = reply.response else {
-                        panic!("ack")
-                    };
-                    let Success::Interrupt { still_queued } = HostRequest::Interrupt
-                        .decode_success(response)
-                        .expect("receipt")
-                    else {
-                        panic!("receipt")
-                    };
-                    queued = still_queued;
-                    assert!(outcomes.is_empty());
-                }
-                OutputMessage::Result(turn) => {
-                    if let Some(id) = queued.first() {
-                        assert_eq!(turn.queued_turn_count, Some(0));
-                        assert_eq!(
-                            turn.envelope.user_message_uuid.as_ref() == Some(id),
-                            !turn.is_error()
-                        );
-                    }
-                    outcomes.push(turn.is_error());
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(outcomes, [true, false]);
-    }
-}
-
-/// Parent IDs distinguish nested tool failures from a successful parent result.
+/// A failed subagent call can have a successful parent tool result.
 #[test]
 fn nested_tool_results_preserve_both_levels() {
     let messages = finished(capture!("nested")).expect("subagent run");
     let results: Vec<_> = messages
         .iter()
         .filter_map(|message| match message {
-            OutputMessage::User(user) => user.tool_results().next().map(|result| (user, result)),
+            User(user) => user.tool_results().next().map(|result| (user, result)),
             _ => None,
         })
         .collect();
-    let [(child, failure), (parent, success)] = results.as_slice() else {
+    let [(child, failure), (_, success)] = results.as_slice() else {
         panic!("nested results")
     };
     assert_eq!(
@@ -418,101 +293,54 @@ fn nested_tool_results_preserve_both_levels() {
     assert!(child.envelope.agent_id.is_some());
     assert_eq!(failure.is_error, Some(true));
     assert!(matches!(success.content, ToolResultContent::Content(_)));
-    assert!(
-        parent
-            .tool_use_result
-            .as_ref()
-            .is_some_and(Value::is_object)
-    );
+    assert!(!success.is_error.unwrap_or_default());
 }
 
-/// Resumption preserves the session ID, not the prompt or event ID.
+/// Malformed records fail rather than falling back to unknown requests.
 #[test]
-fn resume_is_not_resubmission() {
-    let mut ids = Vec::new();
-    for capture in [capture!("create"), capture!("resume")] {
-        for message in finished(capture).expect("complete turn") {
-            if let OutputMessage::User(user) = message {
-                assert!(user.is_replay);
-                ids.push((user.envelope.session_id, user.envelope.uuid));
-            }
-        }
-    }
-    assert_eq!(ids.len(), 2);
-    assert_eq!(ids[0].0, ids[1].0);
-    assert_ne!(ids[0].1, ids[1].1);
-}
-
-/// A single bad frame does not lose later records or alter the original bytes.
-#[test]
-fn malformed_or_unfamiliar_input_never_becomes_an_approval() {
+fn malformed_controls_are_rejected() {
     for line in [
         "{",
+        r#"{"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool"}}"#,
         r#"{"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"t","input":{"path":"ok","path":"other"}}}"#,
-        r#"{"type":"control_request","request_id":"a","request":{"subtype":"future","subtype":"can_use_tool"}}"#,
+        r#"{"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"t","input":{"$serde_json::private::RawValue":"{}"}}}"#,
         r#"{"type":"control_response","response":{"subtype":"success","request_id":"a","request_id":"b"}}"#,
     ] {
         assert!(Record::decode(line.as_bytes()).is_err());
-        assert!(serde_json::from_str::<ControlRequest>(line).is_err());
     }
-    let raw = r#"{"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"t","input":{"$serde_json::private::RawValue":"{}"}}}"#;
-    assert!(Record::decode(raw.as_bytes()).is_err());
+}
+
+/// Future requests retain their original bytes and can receive an error reply.
+#[test]
+fn unknown_requests_preserve_payload_and_id() {
     let bytes = b" {\"type\":\"control_request\",\"request_id\":\"x\",\"request\":{\"subtype\":\"future\",\"more\":true}}\r\n";
     let record = Record::decode(bytes).expect("future request");
     assert_eq!(record.raw, bytes);
-    let mut session = Session::default();
-    let Event::Requested(prompt) = session.receive(&record.message).expect("received") else {
-        panic!("request")
+    let ControlRequest(request) = record.message else {
+        panic!("control request")
     };
-    assert!(!prompt.is_permission());
-    assert!(matches!(
-        session.answer(
-            &prompt,
-            Decision::AllowOnce {
-                input: Default::default()
-            }
-        ),
-        Err(SessionError::NotPermission)
-    ));
-    let error = session
-        .reject(&prompt, "unsupported")
-        .expect("correlated error");
-    assert!(
-        matches!(decode(&error), OutputMessage::ControlResponse(reply) if reply.request_id() == "x" && matches!(reply.response,Response::Error{..}))
+    assert!(matches!(request.request, Request::Unknown(raw) if raw["more"] == true));
+    assert_eq!(
+        wire(InputMessage::error(request.request_id, "unsupported")),
+        json!({
+            "type":"control_response", "response":{"subtype":"error", "request_id":"x", "error":"unsupported"}
+        })
     );
-    assert!(session.disconnect().is_empty());
 }
 
-/// Other captured record shapes and baseline one-shot compatibility.
+/// Completed captures tolerate trailing notifications but not API failures.
 #[test]
-fn individual_records_are_independently_decodable() {
-    for capture in [
+fn completed_captures_report_errored_calls() {
+    for text in [
         capture!("compact"),
         capture!("oneshot"),
         capture!("pending"),
     ] {
-        finished(capture).expect("valid capture");
+        finished(text).expect("complete capture");
     }
-    assert!(matches!(
-        finished(capture!("failure")),
-        Err(RunError::ResultError { .. })
-    ));
-    let OutputMessage::User(user) = decode(capture!("image")) else {
-        panic!("image replay")
+    let Err(RunError::ResultError { messages, .. }) = finished(capture!("failure")) else {
+        panic!("API error")
     };
-    let Content::Image {
-        source: Some(source),
-        ..
-    } = &user.message.content[1]
-    else {
-        panic!("image data")
-    };
-    let image = Content::from_base64_image("image/png", source["data"].as_str().expect("base64"));
-    let input = InputMessage::with_content(vec![Content::from_text("line 1\nline 2"), image])
-        .with_uuid("prompt");
-    let encoded = input.encode().expect("encoded input");
-    assert!(encoded.ends_with('\n') && encoded.lines().count() == 1);
-    let body: Value = serde_json::from_str(&encoded).expect("record");
-    assert_eq!(body["uuid"], "prompt");
-    assert_eq!(body["message"]["content"][1]["source"], json!(source));
+    assert!(matches!(messages.as_slice(), [.., Turn(turn), _]
+        if turn.subtype == "success" && turn.is_error() && turn.api_error_status == Some(400)));
 }

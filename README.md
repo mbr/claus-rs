@@ -82,59 +82,45 @@ The printer displays top-level assistant text once and summarizes other records.
 
 ## Persistent CLI sessions
 
-Use [`claudio::CliBuilder::streaming`] for a long-lived agent. The preset enables partial messages, user replay and the stdio permission bridge. It leaves the native system prompt, persistence, tools and turn budget alone. The CLI handles authentication, model calls, tools, compaction and session storage. You do not need a separate HTTP client or SDK.
+Use [`claudio::CliBuilder::streaming`] to build a command with `stream-json` on stdin and stdout. Keep stdin open across turns. The CLI handles authentication, model calls, tools, compaction and session storage.
+
+`claus` handles one JSON record at a time. Serialize [`claudio::protocol::InputMessage`] for stdin and deserialize [`claudio::protocol::OutputMessage`] from stdout. There is no session object. Your application owns the pipes, assigns IDs and decides how to respond.
 
 **Before spawning:** print mode can run project hooks and MCP servers without a trust dialog. Use a trusted working directory. Check wrappers for injected plugins or pin an executable with `executable(path)`. `setting_sources([])` excludes user, project and local settings; `strict_mcp_config(true)` restricts MCP to explicitly supplied servers. `safe_mode(true)` disables customizations including installed plugins and hooks, but built-ins and managed policy still apply. None of these options is a sandbox. The permission bridge only routes prompts: existing rules can still allow or deny an action without asking the host.
 
 ```rust
 use claus::claudio::{
-    CliBuilder, PermissionMode,
-    control::{Decision, HostRequest},
-    protocol::{InputMessage, Record},
-    session::{Event, Session},
+    control::{Decision, HostRequest, Request},
+    protocol::{InputMessage, OutputMessage},
 };
 
-let command = CliBuilder::streaming()
-    .permission_mode(PermissionMode::Manual)
-    .safe_mode(true)
-    .setting_sources([])
-    .strict_mcp_config(true)
-    .try_build()?;
+// Each encoded string includes its terminating LF.
+let init = InputMessage::request("init-1", HostRequest::Initialize).encode()?;
+let prompt = InputMessage::text("Name a color.").encode()?;
+let interrupt = InputMessage::request("stop-1", HostRequest::Interrupt).encode()?;
 
-let mut session = Session::default();
-let init = session.request(HostRequest::Initialize)?;
-// Write init.line to the child's stdin. Keep the pipe open across turns.
-assert!(init.line.ends_with('\n'));
-
-// Call for each complete stdout line. Write and flush each returned record.
-let mut on_line = |line: &[u8]| -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let record = Record::decode(line)?;
-    let outbound = match session.receive(&record.message)? {
-        Event::Replied { request_id, .. } if request_id == init.request_id => {
-            let prompt = InputMessage::text("Name a color.")
-                .with_uuid("da0573ad-d74d-4066-af5e-14adea53be5b");
-            Some(prompt.encode()?)
-        }
-        Event::Requested(pending) if pending.is_permission() => {
-            Some(session.answer(&pending, Decision::Deny { message: "Not approved.".into() })?)
-        }
-        Event::Requested(pending) => Some(session.reject(&pending, "Unsupported request")?),
-        _ => None,
-    };
-    Ok(outbound)
-};
-# Ok::<(), Box<dyn std::error::Error>>(())
+// A host that immediately denies every permission prompt:
+fn reply(line: &str) -> serde_json::Result<Option<InputMessage>> {
+    let message: OutputMessage = serde_json::from_str(line)?;
+    let OutputMessage::ControlRequest(call) = message else { return Ok(None) };
+    Ok(Some(match call.request {
+        Request::CanUseTool(_) => InputMessage::decision(call.request_id,
+            Decision::Deny { message: "Not approved.".into() }),
+        Request::Unknown(_) => InputMessage::error(call.request_id, "Unsupported request"),
+    }))
+}
+# Ok::<(), serde_json::Error>(())
 ```
 
 Run `cargo run --example persistent` in a trusted, disposable checkout for a complete two-turn example. It uses the authenticated CLI, can incur charges, and asks the model to try a write. The host denies all permission prompts. For a real approval UI, inspect the [`claudio::control::CanUseTool`] request, then supply the exact approved arguments to `Decision::AllowOnce`. Never treat permission suggestions as grants. A successful control exchange can be a denial; a successful turn can include failed tools.
 
-Keep one [`claudio::session::Session`] per process. Bound and frame stdout in the host, drain stderr separately, and keep servicing incoming requests while waiting for replies. Control IDs are independent of command, session, event, API message and tool-use IDs. The helper reserves the `claus:` prefix for its own requests. Out-of-order replies are normal. Withdraw cancelled prompts from the UI; `disconnect()` invalidates handles and reports unresolved requests. On uncertain writes, do not automatically resend prompts.
+Bound and frame stdout in the host, drain stderr separately, and keep servicing requests while waiting for replies. Match control replies by `request_id`, not arrival order. The CLI may echo your own decisions or reply after you withdraw a request, even after the turn ends. Keep pending requests separate by process and direction. Discard approvals on cancellation or disconnect. Do not automatically resend uncertain writes.
 
-Use a fresh command UUID per prompt, even for identical text. A local write, admission, user replay, model stop, turn result, lifecycle completion and process exit are distinct. A complete assistant block may precede the last delta events. Render either the streamed text or the complete blocks, not both. `HostRequest::Interrupt` acknowledges an interruption, not an empty queue. Check individual command UUIDs rather than inferring readiness from a count. Reported costs are CLI accounting, not necessarily subscription charges.
+For lifecycle notifications, send `InputMessage::User(Prompt::text(text).with_uuid(id))` with a fresh command UUID per prompt. A local write, admission, user replay, model stop, turn result, lifecycle completion and process exit are distinct. A complete assistant block may precede the last delta events. Render either the streamed text or the complete blocks, not both. `HostRequest::Interrupt` acknowledges an interruption, not an empty queue. Check individual command UUIDs rather than inferring readiness from a count. Reported costs are CLI accounting, not necessarily subscription charges.
 
-With the `uuid` feature, `session_id(id)` assigns a new native session and `resume(id)` opens an existing one in the same working directory. Use a new process and a fresh control helper on resume; send only new input. For offline playback, decode [`claudio::protocol::Record`] without calling `Session::receive`. `record.raw` borrows the exact input bytes, including any line ending. Keep transcripts, detailed parse errors and control payloads out of logs.
+With the `uuid` feature, `session_id(id)` assigns a new native session and `resume(id)` opens an existing one in the same working directory. On resume, send only new input. For offline playback, [`claudio::protocol::Record::decode`] preserves the exact input bytes, including any line ending, alongside the decoded message. Keep transcripts, detailed parse errors and control payloads out of logs.
 
-The control protocol is version-sensitive. Checked against `claude` `2.1.299` using isolated, scripted model responses. `./test.sh` replays sanitized fixtures offline. The library does not implement hook callbacks, embedded MCP servers, runtime server changes, session-file parsing, process supervision or reconnect policy.
+The control protocol is version-sensitive. Checked against `claude` `2.1.299`, `2.1.331` and `2.1.358` using isolated, scripted model responses. `./test.sh` replays sanitized fixtures offline. The library does not implement hook callbacks, embedded MCP servers, runtime server changes, session-file parsing, process supervision or reconnect policy.
 
 ## Features
 
@@ -160,6 +146,7 @@ cargo run --example assistant --features reqwest-blocking -- config.toml
 ## Migrating from 0.3
 
 - Use `CliBuilder::try_build()` for checked options. `build()` still returns an unchecked, unspawned command. `PermissionMode::Manual` selects `manual` on the command line; the CLI can report `default`.
+- `InputMessage` is now an enum. `InputMessage::text` and `InputMessage::with_content` still work. For direct field access, use `InputMessage::User` and [`claudio::protocol::Prompt`].
 - `OutputMessage` is non-exhaustive. Match `OutputMessage::System(claudio::system::SystemMessage::Init(init))` for initialization fields. Use `Plugin::name()` for both historical and structured entries. Keep a fallback for new and unknown records.
 - Envelope UUIDs, usage and cost can be absent. Model accounting and permission denials now have typed fields. `RunError` retains diagnostic data for explicit inspection instead of printing server or process output.
 - The printer summarizes rather than dumping intermediate tool data. It requires completed turns at EOF.

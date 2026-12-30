@@ -1,7 +1,9 @@
 //! Builds `claude` commands and parses their output.
 //!
 //! [`CliBuilder`] builds an unspawned [`Command`]. The [`protocol`] module
-//! handles newline-delimited JSON.
+//! handles newline-delimited JSON. Serialize [`protocol::InputMessage`] for
+//! stdin and deserialize [`protocol::OutputMessage`] from stdout. The caller
+//! owns the pipes, request IDs, correlation and permission policy.
 //!
 //! # Workspace trust
 //!
@@ -18,7 +20,6 @@
 
 pub mod control;
 pub mod protocol;
-pub mod session;
 pub mod system;
 mod unique;
 

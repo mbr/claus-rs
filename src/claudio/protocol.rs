@@ -1,5 +1,7 @@
 //! Record codec for bidirectional `stream-json` sessions.
 //!
+//! [`InputMessage::encode`] returns one JSON record including LF. Use ordinary
+//! Serde serialization for the same object without framing.
 //! [`Record::decode`] takes one complete UTF-8 record, with or without LF.
 //! [`parse_line`] skips blank lines. Neither interprets history as live input.
 //! Callers own byte framing, bounds, backpressure and the original bytes. Both
@@ -19,7 +21,10 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Map, Value};
 
 use super::{
-    control::{ControlCancelRequest, ControlRequest, ControlResponse},
+    control::{
+        ControlCancelRequest, ControlRequest, ControlResponse, Decision, HostRequest, Reply,
+        serialize_id,
+    },
     system::SystemMessage,
     unique::Unique,
 };
@@ -131,14 +136,14 @@ impl fmt::Debug for RunError {
 pub fn parse_output(output: &Output) -> Result<Vec<OutputMessage>, RunError> {
     let mut messages = Vec::new();
     let mut invalid = None;
-    let mut completion = Completion::default();
+    let mut failed = false;
     for (index, line) in output.stdout.split(|&byte| byte == b'\n').enumerate() {
         if line.trim_ascii().is_empty() {
             continue;
         }
         match serde_json::from_slice::<OutputMessage>(line) {
             Ok(message) => {
-                completion.observe(&message);
+                failed |= matches!(&message, OutputMessage::Result(result) if result.is_error());
                 messages.push(message);
             }
             Err(detail) => {
@@ -149,10 +154,10 @@ pub fn parse_output(output: &Output) -> Result<Vec<OutputMessage>, RunError> {
             }
         }
     }
-    if completion.failed() || !output.status.success() {
+    if failed || !output.status.success() {
         let status = output.status;
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(if completion.failed() {
+        return Err(if failed {
             RunError::ResultError {
                 messages,
                 invalid,
@@ -174,7 +179,7 @@ pub fn parse_output(output: &Output) -> Result<Vec<OutputMessage>, RunError> {
     if messages.is_empty() {
         return Err(RunError::NoMessages);
     }
-    if !completion.is_complete() {
+    if !complete(&messages) {
         return Err(RunError::MissingResult {
             messages,
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -232,55 +237,31 @@ pub enum OutputMessage {
     Unknown(Value),
 }
 
-/// Checks a finite capture for truncation and failed turns at EOF.
-///
-/// This is not a live readiness signal. A process can accept more prompts,
-/// emit late notifications or exit unsuccessfully after the last result.
-#[derive(Default)]
-pub struct Completion {
-    /// Observed admissions without a corresponding terminal lifecycle event.
-    active: BTreeSet<String>,
-    /// Whether a result followed the most recent turn activity.
-    result: bool,
-    /// A later success never clears a failure.
-    failed: bool,
-}
-
-impl Completion {
-    /// Accounts for a record without retaining any message content.
-    pub fn observe(&mut self, message: &OutputMessage) {
+/// Checks a completed capture for unfinished commands or a truncated last turn.
+fn complete(messages: &[OutputMessage]) -> bool {
+    let mut active = BTreeSet::new();
+    let mut result = false;
+    for message in messages {
         match message {
             OutputMessage::CommandLifecycle(command) => match command.state {
                 CommandState::Queued | CommandState::Started => {
-                    self.active.insert(command.command_uuid.clone());
-                    self.result = false;
+                    active.insert(&command.command_uuid);
+                    result = false;
                 }
                 CommandState::Completed | CommandState::Cancelled => {
-                    self.active.remove(&command.command_uuid);
+                    active.remove(&command.command_uuid);
                 }
                 CommandState::Unknown(_) => {}
             },
             OutputMessage::System(SystemMessage::Init(_))
             | OutputMessage::StreamEvent(_)
             | OutputMessage::Assistant(_)
-            | OutputMessage::User(_) => self.result = false,
-            OutputMessage::Result(turn) => {
-                self.result = true;
-                self.failed |= turn.is_error();
-            }
+            | OutputMessage::User(_) => result = false,
+            OutputMessage::Result(_) => result = true,
             _ => {}
         }
     }
-
-    /// Checks for a final result and no unfinished command lifecycles at EOF.
-    pub fn is_complete(&self) -> bool {
-        self.result && self.active.is_empty()
-    }
-
-    /// Whether any turn reported failure, independent of lifecycle completion.
-    pub fn failed(&self) -> bool {
-        self.failed
-    }
+    result && active.is_empty()
 }
 
 impl TryFrom<Unique> for OutputMessage {
@@ -578,12 +559,9 @@ pub struct CacheCreation {
     pub ephemeral_5m_input_tokens: u32,
 }
 
-/// A user prompt sent on stdin. The CLI owns the conversation history.
+/// A user prompt. Set a UUID when the host needs lifecycle notifications.
 #[derive(Clone, Serialize)]
-pub struct InputMessage {
-    /// Message type (always `user`).
-    #[serde(rename = "type")]
-    message_type: &'static str,
+pub struct Prompt {
     /// Caller-supplied command UUID for replay and lifecycle correlation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
@@ -593,13 +571,7 @@ pub struct InputMessage {
     pub message: Message,
 }
 
-impl fmt::Debug for InputMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InputMessage").finish_non_exhaustive()
-    }
-}
-
-impl InputMessage {
+impl Prompt {
     /// Creates a text input message.
     pub fn text(text: impl Into<String>) -> Self {
         Self::with_content(vec![Content::from_text(text)])
@@ -608,7 +580,6 @@ impl InputMessage {
     /// Creates an input message with custom content blocks.
     pub fn with_content(content: Vec<Content>) -> Self {
         Self {
-            message_type: "user",
             uuid: None,
             parent_tool_use_id: None,
             message: Message {
@@ -622,6 +593,96 @@ impl InputMessage {
     pub fn with_uuid(mut self, uuid: impl ToString) -> Self {
         self.uuid = Some(uuid.to_string());
         self
+    }
+}
+
+/// One stdin record. Supply your own IDs and match replies in the host.
+///
+/// ```
+/// use claus::claudio::{control::HostRequest, protocol::{InputMessage, Prompt}};
+///
+/// let init = InputMessage::request("init-1", HostRequest::Initialize);
+/// let prompt = InputMessage::User(Prompt::text("Hello").with_uuid("da0573ad-d74d-4066-af5e-14adea53be5b"));
+/// assert_eq!(init.encode()?, format!("{}\n", serde_json::to_string(&init)?));
+/// assert!(prompt.encode()?.ends_with('\n'));
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputMessage {
+    /// A user prompt, not a replay of the conversation history.
+    User(Prompt),
+    /// A host-initiated control request.
+    ControlRequest {
+        /// Host-assigned correlation ID.
+        #[serde(serialize_with = "serialize_id")]
+        request_id: String,
+        /// Operation and arguments.
+        request: HostRequest,
+    },
+    /// Answer to a CLI request. Its ID is nested inside the response.
+    ControlResponse {
+        /// Decision or protocol error.
+        response: Reply,
+    },
+    /// Withdrawal of an outstanding host request.
+    ControlCancelRequest {
+        /// Original control request ID, not a command UUID.
+        #[serde(serialize_with = "serialize_id")]
+        request_id: String,
+    },
+}
+
+impl fmt::Debug for InputMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputMessage").finish_non_exhaustive()
+    }
+}
+
+impl InputMessage {
+    /// Creates a single text prompt without an explicit UUID.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::User(Prompt::text(text))
+    }
+
+    /// Creates a multipart prompt without an explicit UUID.
+    pub fn with_content(content: Vec<Content>) -> Self {
+        Self::User(Prompt::with_content(content))
+    }
+
+    /// Requests an operation with a fresh host-assigned ID.
+    pub fn request(id: impl Into<String>, request: HostRequest) -> Self {
+        Self::ControlRequest {
+            request_id: id.into(),
+            request,
+        }
+    }
+
+    /// Answers a live `can_use_tool` request. The host checks for cancellation.
+    pub fn decision(id: impl Into<String>, decision: Decision) -> Self {
+        Self::ControlResponse {
+            response: Reply::Success {
+                request_id: id.into(),
+                response: decision,
+            },
+        }
+    }
+
+    /// Reports an unsupported request or other protocol error to the CLI.
+    pub fn error(id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::ControlResponse {
+            response: Reply::Error {
+                request_id: id.into(),
+                error: message.into(),
+            },
+        }
+    }
+
+    /// Withdraws a control request. Use [`HostRequest::Interrupt`] to stop work.
+    pub fn cancel(id: impl Into<String>) -> Self {
+        Self::ControlCancelRequest {
+            request_id: id.into(),
+        }
     }
 
     /// Encodes a single compact JSON record including its terminating LF.

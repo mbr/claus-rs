@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use super::{InputMessage, InvalidRecord, OutputMessage, RunError, parse_line, parse_output};
 use crate::{
     anthropic::{Content, StreamEvent},
-    claudio::system::{Plugin, SystemMessage},
+    claudio::{
+        control::{Decision, HostRequest},
+        system::{Plugin, SystemMessage},
+    },
 };
 
 /// Constructs captured CLI output from newline-delimited messages.
@@ -179,6 +182,33 @@ fn serialize_input_text() {
     assert_eq!(json["message"]["role"], "user");
     assert_eq!(json["message"]["content"][0]["type"], "text");
     assert_eq!(json["message"]["content"][0]["text"], "hello world");
+}
+
+/// Both serialization paths validate IDs while preserving opaque values.
+#[test]
+fn control_ids_are_supplied_by_the_host() {
+    for input in [
+        InputMessage::request("", HostRequest::Interrupt),
+        InputMessage::decision(
+            " ",
+            Decision::Deny {
+                message: "no".into(),
+            },
+        ),
+        InputMessage::error("\n", "unsupported"),
+        InputMessage::cancel(""),
+    ] {
+        assert!(serde_json::to_string(&input).is_err());
+        assert!(input.encode().is_err());
+    }
+    let id = "claus:42";
+    let input = InputMessage::error(id, "first line\nsecond line");
+    let line = input.encode().expect("valid ID");
+    assert_eq!(line.lines().count(), 1);
+    let OutputMessage::ControlResponse(reply) = serde_json::from_str(&line).expect("echo") else {
+        panic!("expected a protocol error reply");
+    };
+    assert_eq!(reply.request_id(), id);
 }
 
 /// Preserves auxiliary messages before, between and after typed messages.

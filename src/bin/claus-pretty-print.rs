@@ -1,6 +1,7 @@
 //! Renders complete messages and protocol summaries from a CLI JSON stream.
 
 use std::{
+    collections::BTreeSet,
     env,
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
@@ -10,7 +11,7 @@ use claus::{
     anthropic::{Content, Delta, StopReason, StreamEvent},
     claudio::{
         control::{Request, Response},
-        protocol::{CommandState, Completion, OutputMessage, Record, ResultMessage},
+        protocol::{CommandState, OutputMessage, Record, ResultMessage},
         system::SystemMessage,
     },
 };
@@ -60,7 +61,8 @@ impl<W: Write> Printer<W> {
     /// Reports bad records and failed turns even if a later turn succeeds.
     fn run(mut self, input: impl BufRead, mut errors: impl Write) -> io::Result<ExitCode> {
         let mut status = ExitCode::SUCCESS;
-        let mut completion = Completion::default();
+        let mut active = BTreeSet::new();
+        let mut complete = false;
         for (index, line) in input.split(b'\n').enumerate() {
             let line = line?;
             if line.trim_ascii().is_empty() {
@@ -68,7 +70,29 @@ impl<W: Write> Printer<W> {
             }
             match Record::decode(&line) {
                 Ok(Record { message, .. }) => {
-                    completion.observe(&message);
+                    match &message {
+                        OutputMessage::CommandLifecycle(command) => match command.state {
+                            CommandState::Queued | CommandState::Started => {
+                                active.insert(command.command_uuid.clone());
+                                complete = false;
+                            }
+                            CommandState::Completed | CommandState::Cancelled => {
+                                active.remove(&command.command_uuid);
+                            }
+                            CommandState::Unknown(_) => {}
+                        },
+                        OutputMessage::System(SystemMessage::Init(_))
+                        | OutputMessage::StreamEvent(_)
+                        | OutputMessage::Assistant(_)
+                        | OutputMessage::User(_) => complete = false,
+                        OutputMessage::Result(result) => {
+                            complete = true;
+                            if result.is_error() {
+                                status = ExitCode::FAILURE;
+                            }
+                        }
+                        _ => {}
+                    }
                     self.message(&message)?;
                     self.output.flush()?;
                 }
@@ -84,18 +108,14 @@ impl<W: Write> Printer<W> {
                 }
             }
         }
-        if !completion.is_complete() {
+        if !complete || !active.is_empty() {
             writeln!(
                 errors,
                 "stream ended without a result or command completion"
             )?;
             return Ok(ExitCode::FAILURE);
         }
-        Ok(if completion.failed() {
-            ExitCode::FAILURE
-        } else {
-            status
-        })
+        Ok(status)
     }
 
     /// Highlights a summary without adding terminal escapes to piped output.

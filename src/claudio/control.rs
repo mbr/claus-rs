@@ -1,4 +1,5 @@
-//! Bidirectional control records. Encoders include the terminating LF.
+//! Control payloads for [`super::protocol::InputMessage`] and
+//! [`super::protocol::OutputMessage`].
 //!
 //! Decoding has no side effects. In particular a successful reply can be an
 //! echo of a denial. Correlate replies before calling
@@ -53,14 +54,6 @@ fn serialize_mode<S: Serializer>(
 }
 
 impl HostRequest {
-    /// Encodes the complete request including the terminating LF.
-    pub fn encode(&self, request_id: &str) -> Result<String> {
-        encode(Outbound::Request {
-            request_id: nonblank(request_id)?,
-            request: self,
-        })
-    }
-
     /// Decodes the inner body of a correlated [`Response::Success`].
     pub fn decode_success(&self, response: Option<Object>) -> Result<Success> {
         let mut body = response.unwrap_or_default();
@@ -76,7 +69,9 @@ impl HostRequest {
                     .transpose()?
                     .unwrap_or_default(),
             },
-            Self::SetModel { .. } => Success::SetModel,
+            Self::SetModel { .. } => Success::SetModel {
+                model: body.remove("model").map(from_value).transpose()?,
+            },
             Self::SetPermissionMode { .. } => Success::SetPermissionMode {
                 mode: label(&body, "mode")?.to_owned(),
             },
@@ -99,7 +94,10 @@ pub enum Success {
         still_queued: Vec<String>,
     },
     /// Model change acknowledged.
-    SetModel,
+    SetModel {
+        /// Resolved model name, absent on older CLIs.
+        model: Option<String>,
+    },
     /// Permission policy reported after the change.
     SetPermissionMode {
         /// Effective mode, which can differ from the launch spelling.
@@ -214,7 +212,7 @@ impl TryFrom<Unique> for ControlRequest {
     }
 }
 
-/// A CLI request payload. Use [`encode_error`] for unsupported requests.
+/// A CLI request. Use [`super::protocol::InputMessage::error`] if unsupported.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "Unique")]
 pub enum Request {
@@ -491,84 +489,34 @@ pub enum Decision {
     },
 }
 
-/// Encodes a permission reply including the terminating LF.
-pub fn encode_decision(request_id: &str, decision: &Decision) -> Result<String> {
-    encode(Outbound::Response {
-        response: Reply::Success {
-            request_id: nonblank(request_id)?,
-            response: decision,
-        },
-    })
+/// Validates the ID for both ordinary Serde and newline-delimited output.
+pub(super) fn serialize_id<S: Serializer>(
+    id: &str,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(nonblank(id).map_err(serde::ser::Error::custom)?)
 }
 
-/// Encodes a protocol error including the terminating LF.
-pub fn encode_error(request_id: &str, message: &str) -> Result<String> {
-    encode(Outbound::Response {
-        response: Reply::Error {
-            request_id: nonblank(request_id)?,
-            error: message,
-        },
-    })
-}
-
-/// Encodes a request withdrawal including the terminating LF.
-pub fn encode_cancel(request_id: &str) -> Result<String> {
-    encode(Outbound::Cancel {
-        request_id: nonblank(request_id)?,
-    })
-}
-
-/// Borrowed envelope for host output.
-#[derive(Serialize)]
-#[serde(tag = "type")]
-enum Outbound<'a> {
-    /// Host-initiated control.
-    #[serde(rename = "control_request")]
-    Request {
-        /// Host-assigned ID.
-        request_id: &'a str,
-        /// Inner payload.
-        request: &'a HostRequest,
-    },
-    /// Answer to a CLI request.
-    #[serde(rename = "control_response")]
-    Response {
-        /// Correlated answer.
-        response: Reply<'a>,
-    },
-    /// Withdrawal of an outstanding request.
-    #[serde(rename = "control_cancel_request")]
-    Cancel {
-        /// Previously assigned ID.
-        request_id: &'a str,
-    },
-}
-
-/// Answers the host can send to the CLI.
-#[derive(Serialize)]
+/// A host reply. Success describes the exchange, not the permission decision.
+#[derive(Clone, Serialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
-enum Reply<'a> {
+pub enum Reply {
     /// Explicit answer to a permission request.
     Success {
         /// CLI-assigned ID.
-        request_id: &'a str,
+        #[serde(serialize_with = "serialize_id")]
+        request_id: String,
         /// One-off decision.
-        response: &'a Decision,
+        response: Decision,
     },
     /// Request handling failed.
     Error {
         /// CLI-assigned ID.
-        request_id: &'a str,
+        #[serde(serialize_with = "serialize_id")]
+        request_id: String,
         /// Host-supplied diagnostic.
-        error: &'a str,
+        error: String,
     },
-}
-
-/// Frames one compact JSON object.
-fn encode(record: Outbound<'_>) -> Result<String> {
-    let mut line = serde_json::to_string(&record)?;
-    line.push('\n');
-    Ok(line)
 }
 
 /// Compatibility checks for host, CLI and echoed control records.
@@ -578,8 +526,9 @@ mod tests {
 
     use super::{
         ControlCancelRequest, ControlRequest, ControlResponse, Decision, HostRequest,
-        PermissionMode, Request, Response, Success, encode_cancel, encode_decision, encode_error,
+        PermissionMode, Request, Response, Success,
     };
+    use crate::claudio::protocol::InputMessage;
 
     /// Checks the framing as well as the JSON payload.
     fn record(line: String) -> Value {
@@ -595,7 +544,7 @@ mod tests {
             mode: PermissionMode::Manual,
         };
         assert_eq!(
-            record(request.encode("mode")?),
+            record(InputMessage::request("mode", request.clone()).encode()?),
             json!({
                 "type":"control_request", "request_id":"mode",
                 "request":{"subtype":"set_permission_mode", "mode":"default"}
@@ -630,13 +579,17 @@ mod tests {
         assert_eq!(init.commands[0].name, "help");
         assert_eq!(init.models[0].extra["supportsEffort"], true);
         assert_eq!(init.capabilities, ["test"]);
+        let change = HostRequest::SetModel {
+            model: "sonnet".into(),
+        };
         assert!(matches!(
-            HostRequest::SetModel {
-                model: "sonnet".into()
-            }
-            .decode_success(None)?,
-            Success::SetModel
+            change.decode_success(None)?,
+            Success::SetModel { model: None }
         ));
+        let resolved = from_value(json!({"model": "claude-sonnet-5-6"}))?;
+        assert!(
+            matches!(change.decode_success(resolved)?, Success::SetModel { model: Some(name) } if name == "claude-sonnet-5-6")
+        );
         let body = from_value(json!({"still_queued":["next"]}))?;
         assert!(matches!(HostRequest::Interrupt.decode_success(body)?,
             Success::Interrupt { still_queued } if still_queued == ["next"]));
@@ -675,7 +628,7 @@ mod tests {
                 json!({"behavior":"deny","message":"No"}),
             ),
         ] {
-            let reply = record(encode_decision(&request.request_id, &decision)?);
+            let reply = record(InputMessage::decision(&request.request_id, decision).encode()?);
             assert_eq!(
                 reply,
                 json!({
@@ -689,7 +642,7 @@ mod tests {
             };
             assert!(HostRequest::Interrupt.decode_success(response).is_err());
         }
-        let cancel: ControlCancelRequest = from_value(record(encode_cancel("p")?))?;
+        let cancel: ControlCancelRequest = from_value(record(InputMessage::cancel("p").encode()?))?;
         assert_eq!(cancel.request_id, "p");
         Ok(())
     }
@@ -701,8 +654,9 @@ mod tests {
         let request: ControlRequest =
             from_value(json!({"type":"control_request","request_id":"x","request":payload}))?;
         assert!(matches!(request.request, Request::Unknown(raw) if raw == payload));
-        let error: ControlResponse =
-            from_value(record(encode_error(&request.request_id, "Unsupported")?))?;
+        let error: ControlResponse = from_value(record(
+            InputMessage::error(&request.request_id, "Unsupported").encode()?,
+        ))?;
         assert_eq!(error.request_id(), "x");
         assert!(matches!(error.response, Response::Error { error, .. } if error == "Unsupported"));
         let payload = json!({"subtype":"future","request_id":"y","data":[1]});

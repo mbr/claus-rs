@@ -15,9 +15,8 @@ use std::{
 
 use claus::claudio::{
     CliBuilder, PermissionMode,
-    control::{Decision, HostRequest},
-    protocol::{self, CommandState, InputMessage, OutputMessage},
-    session::{Event, Session},
+    control::{Decision, HostRequest, Request, Response},
+    protocol::{self, CommandState, InputMessage, OutputMessage, Prompt},
 };
 
 /// Returns failures from the pipe worker to the supervising thread.
@@ -75,15 +74,10 @@ fn main() -> Result<()> {
 /// Keeps stdin open until the last command completes, then drains stdout.
 fn converse(mut input: ChildStdin, output: ChildStdout) -> Result<()> {
     let mut output = BufReader::new(output);
-    let mut session = Session::default();
-    let init = session.request(HostRequest::Initialize)?;
-    input.write_all(init.line.as_bytes())?;
-    wait_for(
-        Target::Reply(&init.request_id),
-        &mut session,
-        &mut input,
-        &mut output,
-    )?;
+    let id = "init-1";
+    let init = InputMessage::request(id, HostRequest::Initialize);
+    input.write_all(init.encode()?.as_bytes())?;
+    wait_for(Target::Reply(id), &mut input, &mut output)?;
 
     let mut denied = false;
     for (uuid, prompt) in [
@@ -93,9 +87,9 @@ fn converse(mut input: ChildStdin, output: ChildStdout) -> Result<()> {
             "Try to write that color to marker.txt once. Report what happened.",
         ),
     ] {
-        let line = InputMessage::text(prompt).with_uuid(uuid).encode()?;
-        input.write_all(line.as_bytes())?;
-        denied |= wait_for(Target::Turn(uuid), &mut session, &mut input, &mut output)?;
+        let message = InputMessage::User(Prompt::text(prompt).with_uuid(uuid));
+        input.write_all(message.encode()?.as_bytes())?;
+        denied |= wait_for(Target::Turn(uuid), &mut input, &mut output)?;
     }
     if !denied {
         eprintln!("No permission prompt was received; no denial was demonstrated.");
@@ -103,9 +97,6 @@ fn converse(mut input: ChildStdin, output: ChildStdout) -> Result<()> {
 
     drop(input);
     io::copy(&mut output, &mut io::sink())?;
-    if !session.disconnect().is_empty() {
-        return Err("unresolved control requests at disconnect".into());
-    }
     Ok(())
 }
 
@@ -119,12 +110,7 @@ enum Target<'a> {
 }
 
 /// Handles control requests and reports whether a permission prompt was denied.
-fn wait_for(
-    target: Target<'_>,
-    session: &mut Session,
-    input: &mut ChildStdin,
-    output: &mut impl BufRead,
-) -> Result<bool> {
+fn wait_for(target: Target<'_>, input: &mut ChildStdin, output: &mut impl BufRead) -> Result<bool> {
     let mut denied = false;
     let mut result = None;
     let mut completed = false;
@@ -133,58 +119,67 @@ fn wait_for(
             continue;
         };
         let msg = record.map_err(|_| "invalid CLI record")?;
-        let event = session.receive(&msg)?;
-        match (target, event) {
-            (_, Event::Requested(pending)) => {
-                let line = if pending.is_permission() {
-                    denied = true;
-                    session.answer(
-                        &pending,
-                        Decision::Deny {
-                            message: "This example does not permit tools.".into(),
-                        },
-                    )?
-                } else {
-                    session.reject(&pending, "Unsupported control request")?
+        match (target, msg) {
+            (_, OutputMessage::ControlRequest(request)) => {
+                let reply = match request.request {
+                    Request::CanUseTool(_) => {
+                        denied = true;
+                        InputMessage::decision(
+                            request.request_id,
+                            Decision::Deny {
+                                message: "This example does not permit tools.".into(),
+                            },
+                        )
+                    }
+                    Request::Unknown(_) => {
+                        InputMessage::error(request.request_id, "Unsupported control request")
+                    }
                 };
-                input.write_all(line.as_bytes())?;
+                input.write_all(reply.encode()?.as_bytes())?;
             }
-            (Target::Reply(id), Event::Replied { request_id, .. }) if request_id == id => {
+            (Target::Reply(id), OutputMessage::ControlResponse(reply))
+                if reply.request_id() == id =>
+            {
+                let Response::Success { response, .. } = reply.response else {
+                    return Err("CLI refused initialization".into());
+                };
+                HostRequest::Initialize
+                    .decode_success(response)
+                    .map_err(|_| "invalid initialization reply")?;
                 return Ok(denied);
             }
-            (Target::Turn(uuid), Event::Other) => {
-                match msg {
-                    OutputMessage::Result(turn) => {
-                        let envelope = &turn.envelope;
-                        if !envelope
-                            .user_message_uuid
-                            .iter()
-                            .chain(&envelope.user_message_uuids)
-                            .any(|id| id == uuid)
-                        {
-                            continue;
-                        }
-                        if turn.is_error() {
-                            return Err("CLI turn failed".into());
-                        }
-                        result = Some(turn);
-                    }
-                    OutputMessage::CommandLifecycle(l) if l.command_uuid == uuid => match l.state {
-                        CommandState::Completed => completed = true,
-                        CommandState::Cancelled => return Err("command cancelled".into()),
-                        _ => {}
-                    },
-                    _ => {}
+            (Target::Turn(uuid), OutputMessage::Result(turn)) => {
+                let envelope = &turn.envelope;
+                if !envelope
+                    .user_message_uuid
+                    .iter()
+                    .chain(&envelope.user_message_uuids)
+                    .any(|id| id == uuid)
+                {
+                    continue;
                 }
-                if completed && let Some(turn) = result {
-                    if let Some(mut text) = turn.result {
-                        text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-                        writeln!(io::stdout(), "{text}")?;
-                    }
-                    return Ok(denied);
+                if turn.is_error() {
+                    return Err("CLI turn failed".into());
+                }
+                result = Some(turn);
+            }
+            (Target::Turn(uuid), OutputMessage::CommandLifecycle(command))
+                if command.command_uuid == uuid =>
+            {
+                match command.state {
+                    CommandState::Completed => completed = true,
+                    CommandState::Cancelled => return Err("command cancelled".into()),
+                    _ => {}
                 }
             }
             _ => {}
+        }
+        if completed && let Some(turn) = result {
+            if let Some(mut text) = turn.result {
+                text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+                writeln!(io::stdout(), "{text}")?;
+            }
+            return Ok(denied);
         }
     }
     Err("CLI closed stdout before completing the operation".into())
