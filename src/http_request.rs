@@ -1,297 +1,265 @@
-//! Abstract HTTP request.
+//! HTTP requests for the Anthropic API, independent of the HTTP client.
 //!
-//! The [`HttpRequest`] type represents an HTTP request that can (and should) be sent to the
-//! Anthropic API, without committing to a specific HTTP client.
-//!
-//! ## Features
-//!
-//! If the `reqwest`/`reqwest-blocking` feature is enabled, the [`HttpRequest`] type can be
-//! converted to a [`reqwest::Request`] or [`reqwest::blocking::Request`] using the
-//! `try_into_reqwest` or `try_into_reqwest_blocking` methods.
+//! Enable `reqwest` to convert an [`HttpRequest`] to an asynchronous request
+//! or request builder. The `reqwest-blocking` feature also enables blocking
+//! requests. Both request types implement [`TryFrom<HttpRequest>`].
 
 use std::{fmt, sync::Arc};
 
-/// HTTP request encapsulation.
+/// An HTTPS request ready to pass to an HTTP client.
 ///
-/// This type represents an HTTP request. Supports pretty-printing the request as a string (through
-/// the [`std::fmt::Display`] trait).
-///
-/// ## `reqwest`/`reqwest-blocking` feature
-///
-/// If the `reqwest`/`reqwest-blocking` feature is enabled, the
-/// [`HttpRequest`] type can be converted to a `reqwest::Request` or
-/// `reqwest::blocking::Request` using the `try_into_reqwest` or `try_into_reqwest_blocking`
-/// methods.
-///
-/// Additionally, the `From<HttpRequest>` trait is implemented for `reqwest::Request` and
-/// `reqwest::blocking::Request`, beware that it will panic if the conversion fails.
-#[derive(Debug)]
+/// [`fmt::Debug`] and [`fmt::Display`] redact API keys, authorization headers
+/// and cookies, but include the request body. The [`Self::headers`] field and
+/// [`Self::render_headers`] expose the original values.
 pub struct HttpRequest {
-    /// Request host.
+    /// Request host without the scheme or path.
     pub host: String,
-    /// Request path.
+    /// Request path, including the leading slash.
     pub path: String,
     /// HTTP method.
     pub method: &'static str,
-    /// Request headers.
+    /// Request headers, including credentials.
     pub headers: Vec<(&'static str, Arc<str>)>,
     /// Request body.
     pub body: String,
 }
 
+/// Identifies credential headers regardless of their capitalization.
+fn is_sensitive_header(name: &str) -> bool {
+    [
+        "x-api-key",
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+    ]
+    .iter()
+    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
 impl HttpRequest {
-    /// Renders the headers as a string.
+    /// Renders the raw headers separated by newlines, without adding `Host`.
     ///
-    /// The returned string is suitable for use in an HTTP request unaltered. Does not include the
-    /// `Host` header.
+    /// The result includes credentials such as `x-api-key`. Do not log it.
     pub fn render_headers(&self) -> String {
         self.headers
             .iter()
-            .map(|(k, v)| format!("{}: {}", k, v.as_ref()))
+            .map(|(name, value)| format!("{name}: {value}"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Yields headers for display without exposing credentials.
+    fn redacted_headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.headers.iter().map(|(name, value)| {
+            let value = if is_sensitive_header(name) {
+                "[REDACTED]"
+            } else {
+                value.as_ref()
+            };
+            (*name, value)
+        })
+    }
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("host", &self.host)
+            .field("path", &self.path)
+            .field("method", &self.method)
+            .field("headers", &self.redacted_headers().collect::<Vec<_>>())
+            .field("body", &self.body)
+            .finish()
     }
 }
 
 impl fmt::Display for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{} {} HTTP/1.1", self.method, self.path)?;
-
         writeln!(f, "Host: {}", self.host)?;
-        for (key, value) in &self.headers {
-            writeln!(f, "{}: {}", key, value.as_ref())?;
+        for (name, value) in self.redacted_headers() {
+            writeln!(f, "{name}: {value}")?;
         }
-
-        // Empty line between headers and body
         writeln!(f)?;
-
-        // Write body
-        write!(f, "{}", self.body)?;
-
-        Ok(())
+        write!(f, "{}", self.body)
     }
+}
+
+/// An error converting an [`HttpRequest`] for use with `reqwest`.
+#[cfg(feature = "reqwest")]
+#[derive(Debug, thiserror::Error)]
+pub enum RequestError {
+    /// The method, URI or headers are invalid.
+    #[error("invalid HTTP request")]
+    Http(#[source] http::Error),
+    /// The HTTP request could not be represented by `reqwest`.
+    #[error("failed to convert HTTP request to reqwest")]
+    Reqwest(#[source] reqwest::Error),
 }
 
 #[cfg(feature = "reqwest")]
 impl HttpRequest {
-    /// Converts this [`HttpRequest`] into a [`reqwest::Request`].
-    pub fn try_into_reqwest(self) -> Result<reqwest::Request, Box<dyn std::error::Error>> {
-        let method = reqwest::Method::from_bytes(self.method.as_bytes())?;
-
-        let url_string = format!("https://{}{}", self.host, self.path);
-        let url = reqwest::Url::parse(&url_string)?;
-        let mut request = reqwest::Request::new(method, url);
-
-        *request.body_mut() = Some(self.body.into());
-
-        let headers = request.headers_mut();
-        for (key, value) in self.headers {
-            let header_name = reqwest::header::HeaderName::from_bytes(key.as_bytes())?;
-            let header_value = reqwest::header::HeaderValue::from_str(&value)?;
-            headers.insert(header_name, header_value);
+    /// Validates the request and marks credentials as sensitive for `reqwest`.
+    fn try_into_http(self) -> Result<http::Request<String>, RequestError> {
+        let mut request = http::Request::builder()
+            .method(self.method)
+            .uri(format!("https://{}{}", self.host, self.path))
+            .body(self.body)
+            .map_err(RequestError::Http)?;
+        for (name, value) in self.headers {
+            let name =
+                http::HeaderName::try_from(name).map_err(|e| RequestError::Http(e.into()))?;
+            let mut value = http::HeaderValue::try_from(value.as_ref())
+                .map_err(|e| RequestError::Http(e.into()))?;
+            value.set_sensitive(is_sensitive_header(name.as_str()));
+            request.headers_mut().insert(name, value);
         }
-
         Ok(request)
     }
 
-    /// Converts this [`HttpRequest`] into a [`reqwest::RequestBuilder`] using the provided client.
+    /// Converts the request to a [`reqwest::Request`].
+    ///
+    /// Requires the `reqwest` feature.
+    pub fn try_into_reqwest(self) -> Result<reqwest::Request, RequestError> {
+        self.try_into()
+    }
+
+    /// Validates the request and creates a [`reqwest::RequestBuilder`].
+    ///
+    /// Requires the `reqwest` feature.
     pub fn try_into_reqwest_builder(
         self,
         client: &reqwest::Client,
-    ) -> Result<reqwest::RequestBuilder, Box<dyn std::error::Error>> {
-        let method = reqwest::Method::from_bytes(self.method.as_bytes())?;
-        let url_string = format!("https://{}{}", self.host, self.path);
-
-        let mut request_builder = client.request(method, &url_string).body(self.body);
-
-        // Add headers
-        for (key, value) in self.headers {
-            request_builder = request_builder.header(key, value.as_ref());
-        }
-
-        Ok(request_builder)
+    ) -> Result<reqwest::RequestBuilder, RequestError> {
+        Ok(reqwest::RequestBuilder::from_parts(
+            client.clone(),
+            self.try_into_reqwest()?,
+        ))
     }
-}
 
-#[cfg(feature = "reqwest-blocking")]
-impl HttpRequest {
-    /// Converts this [`HttpRequest`] into a [`reqwest::blocking::Request`].
-    pub fn try_into_reqwest_blocking(
-        self,
-    ) -> Result<reqwest::blocking::Request, Box<dyn std::error::Error>> {
-        let method = reqwest::Method::from_bytes(self.method.as_bytes())?;
-
-        let url_string = format!("https://{}{}", self.host, self.path);
-        let url = reqwest::Url::parse(&url_string)?;
-        let mut request = reqwest::blocking::Request::new(method, url);
-
-        *request.body_mut() = Some(self.body.into());
-
-        let headers = request.headers_mut();
-        for (key, value) in self.headers {
-            let header_name = reqwest::header::HeaderName::from_bytes(key.as_bytes())?;
-            let header_value = reqwest::header::HeaderValue::from_str(&value)?;
-            headers.insert(header_name, header_value);
-        }
-
-        Ok(request)
+    /// Converts the request to a [`reqwest::blocking::Request`].
+    ///
+    /// Requires the `reqwest-blocking` feature.
+    #[cfg(feature = "reqwest-blocking")]
+    pub fn try_into_reqwest_blocking(self) -> Result<reqwest::blocking::Request, RequestError> {
+        self.try_into()
     }
 }
 
 #[cfg(feature = "reqwest")]
-impl From<HttpRequest> for reqwest::Request {
-    fn from(http_request: HttpRequest) -> Self {
-        http_request
-            .try_into_reqwest()
-            .expect("failed to convert to reqwest::Request")
+impl TryFrom<HttpRequest> for reqwest::Request {
+    type Error = RequestError;
+
+    fn try_from(request: HttpRequest) -> Result<Self, Self::Error> {
+        Self::try_from(request.try_into_http()?).map_err(RequestError::Reqwest)
     }
 }
 
 #[cfg(feature = "reqwest-blocking")]
-impl From<HttpRequest> for reqwest::blocking::Request {
-    fn from(http_request: HttpRequest) -> Self {
-        http_request
-            .try_into_reqwest_blocking()
-            .expect("failed to convert to reqwest::blocking::Request")
+impl TryFrom<HttpRequest> for reqwest::blocking::Request {
+    type Error = RequestError;
+
+    fn try_from(request: HttpRequest) -> Result<Self, Self::Error> {
+        Self::try_from(request.try_into_http()?).map_err(RequestError::Reqwest)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::HttpRequest;
+    #[cfg(feature = "reqwest")]
+    use super::RequestError;
+
+    /// Builds a request with both public and sensitive headers.
+    fn request() -> HttpRequest {
+        HttpRequest {
+            host: "api.anthropic.com".into(),
+            path: "/v1/messages".into(),
+            method: "POST",
+            headers: vec![
+                ("content-type", "application/json".into()),
+                ("X-API-Key", "secret-key".into()),
+                ("authorization", "Bearer secret-token".into()),
+                ("Proxy-Authorization", "Basic secret-proxy".into()),
+                ("Cookie", "session=secret-cookie".into()),
+                ("Set-Cookie", "session=secret-session".into()),
+            ],
+            body: r#"{"messages":[]}"#.into(),
+        }
+    }
+
+    #[test]
+    fn formatting_redacts_credentials_but_render_headers_keeps_them() {
+        let request = request();
+        for output in [format!("{request}"), format!("{request:?}")] {
+            assert!(!output.contains("secret"));
+            assert!(output.contains("X-API-Key"));
+            assert!(output.contains("application/json"));
+        }
+        assert!(request.render_headers().contains("X-API-Key: secret-key"));
+    }
+
+    /// Checks that conversion preserves headers and marks only credentials.
+    #[cfg(feature = "reqwest")]
+    fn assert_headers(headers: &http::HeaderMap) {
+        for (name, value) in request().headers {
+            assert_eq!(headers[name], value.as_ref());
+            assert_eq!(headers[name].is_sensitive(), name != "content-type");
+        }
+    }
 
     #[cfg(feature = "reqwest")]
     #[test]
-    fn test_http_request_to_reqwest_conversion() {
-        let http_request = super::HttpRequest {
-            host: "api.anthropic.com".to_string(),
-            path: "/v1/messages".to_string(),
-            method: "POST",
-            headers: vec![
-                ("content-type", std::sync::Arc::from("application/json")),
-                ("anthropic-version", std::sync::Arc::from("2023-06-01")),
-                ("x-api-key", std::sync::Arc::from("test-key")),
-                (
-                    "anthropic-model",
-                    std::sync::Arc::from("claude-3-sonnet-20240229"),
-                ),
-                ("max-tokens", std::sync::Arc::from("1024")),
-            ],
-            body:
-                r#"{"messages":[{"role":"user","content":{"type":"text","text":"Hello, world!"}}]}"#
-                    .to_string(),
-        };
-
-        // Convert to reqwest::Request
-        let reqwest_request: reqwest::Request = http_request.into();
-
-        assert_eq!(reqwest_request.method(), &reqwest::Method::POST);
-        assert_eq!(
-            reqwest_request.url().as_str(),
-            "https://api.anthropic.com/v1/messages"
-        );
-
-        let headers = reqwest_request.headers();
-        assert_eq!(headers.get("content-type").unwrap(), "application/json");
-        assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
-        assert_eq!(headers.get("x-api-key").unwrap(), "test-key");
-
-        let body = reqwest_request.body().unwrap();
-        let body_bytes = body.as_bytes().unwrap();
-        let body_str = std::str::from_utf8(body_bytes).unwrap();
-        assert!(body_str.contains("Hello, world!"));
-        assert!(body_str.contains("\"type\":\"text\""));
+    fn converts_to_reqwest_request_and_builder() {
+        let direct = reqwest::Request::try_from(request()).expect("valid request");
+        let built = request()
+            .try_into_reqwest_builder(&reqwest::Client::new())
+            .expect("valid request")
+            .build()
+            .expect("valid builder");
+        for converted in [direct, built] {
+            assert_eq!(converted.method(), http::Method::POST);
+            assert_eq!(
+                converted.url().as_str(),
+                "https://api.anthropic.com/v1/messages"
+            );
+            assert_headers(converted.headers());
+            let body = converted.body().expect("request body");
+            assert_eq!(body.as_bytes(), Some(request().body.as_bytes()));
+        }
     }
 
     #[cfg(feature = "reqwest-blocking")]
     #[test]
-    fn test_http_request_to_reqwest_blocking_conversion() {
-        let http_request = super::HttpRequest {
-            host: "api.anthropic.com".to_string(),
-            path: "/v1/messages".to_string(),
-            method: "POST",
-            headers: vec![
-                ("content-type", std::sync::Arc::from("application/json")),
-                ("anthropic-version", std::sync::Arc::from("2023-06-01")),
-                ("x-api-key", std::sync::Arc::from("test-key")),
-                (
-                    "anthropic-model",
-                    std::sync::Arc::from("claude-3-sonnet-20240229"),
-                ),
-                ("max-tokens", std::sync::Arc::from("1024")),
-            ],
-            body:
-                r#"{"messages":[{"role":"user","content":{"type":"text","text":"Hello, world!"}}]}"#
-                    .to_string(),
-        };
-
-        // Convert to reqwest::blocking::Request
-        let reqwest_request: reqwest::blocking::Request = http_request.into();
-
-        assert_eq!(reqwest_request.method(), &reqwest::Method::POST);
-        assert_eq!(
-            reqwest_request.url().as_str(),
-            "https://api.anthropic.com/v1/messages"
-        );
-
-        let headers = reqwest_request.headers();
-        assert_eq!(headers.get("content-type").unwrap(), "application/json");
-        assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
-        assert_eq!(headers.get("x-api-key").unwrap(), "test-key");
-
-        let body = reqwest_request.body().unwrap();
-        let body_bytes = body.as_bytes().unwrap();
-        let body_str = std::str::from_utf8(body_bytes).unwrap();
-        assert!(body_str.contains("Hello, world!"));
-        assert!(body_str.contains("\"type\":\"text\""));
+    fn converts_to_blocking_request() {
+        let converted = request()
+            .try_into_reqwest_blocking()
+            .expect("valid request");
+        assert_headers(converted.headers());
+        let body = converted.body().expect("request body");
+        assert_eq!(body.as_bytes(), Some(request().body.as_bytes()));
     }
 
     #[cfg(feature = "reqwest")]
     #[test]
-    fn test_http_request_to_reqwest_request_builder() {
-        let http_request = super::HttpRequest {
-            host: "api.anthropic.com".to_string(),
-            path: "/v1/messages".to_string(),
-            method: "POST",
-            headers: vec![
-                ("content-type", std::sync::Arc::from("application/json")),
-                ("anthropic-version", std::sync::Arc::from("2023-06-01")),
-                ("x-api-key", std::sync::Arc::from("test-key")),
-                (
-                    "anthropic-model",
-                    std::sync::Arc::from("claude-3-sonnet-20240229"),
-                ),
-                ("max-tokens", std::sync::Arc::from("1024")),
-            ],
-            body:
-                r#"{"messages":[{"role":"user","content":{"type":"text","text":"Hello, world!"}}]}"#
-                    .to_string(),
-        };
+    fn a_replacement_credential_is_not_sent_alongside_the_original() {
+        let mut request = request();
+        request.headers.push(("x-api-key", "replacement".into()));
+        let converted = request.try_into_reqwest().expect("valid request");
+        let mut keys = converted.headers().get_all("x-api-key").iter();
+        assert_eq!(keys.next().expect("credential"), "replacement");
+        assert!(keys.next().is_none());
+    }
 
-        let client = reqwest::Client::new();
-
-        // Convert to reqwest::RequestBuilder
-        let request_builder = http_request
-            .try_into_reqwest_builder(&client)
-            .expect("should convert successfully");
-
-        // Build the request to test it
-        let request = request_builder.build().expect("should build successfully");
-
-        assert_eq!(request.method(), &reqwest::Method::POST);
-        assert_eq!(
-            request.url().as_str(),
-            "https://api.anthropic.com/v1/messages"
-        );
-
-        let headers = request.headers();
-        assert_eq!(headers.get("content-type").unwrap(), "application/json");
-        assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
-        assert_eq!(headers.get("x-api-key").unwrap(), "test-key");
-
-        let body = request.body().unwrap();
-        let body_bytes = body.as_bytes().unwrap();
-        let body_str = std::str::from_utf8(body_bytes).unwrap();
-        assert!(body_str.contains("Hello, world!"));
-        assert!(body_str.contains("\"type\":\"text\""));
+    #[cfg(feature = "reqwest")]
+    #[test]
+    fn rejects_invalid_credentials_before_returning_a_builder() {
+        let mut request = request();
+        request.headers.push(("x-api-key", "invalid\nkey".into()));
+        assert!(matches!(
+            request.try_into_reqwest_builder(&reqwest::Client::new()),
+            Err(RequestError::Http(error)) if error.is::<http::header::InvalidHeaderValue>()
+        ));
     }
 }

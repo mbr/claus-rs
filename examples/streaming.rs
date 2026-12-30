@@ -1,193 +1,175 @@
-//! Streaming chat example, similar to `simple_chat.rs` but using the streaming API.
-//!
-//! Response fragments will be flushed to stdout as they are received.
-//!
-//! ## How to run
+//! Streams a text chat, flushing each response fragment to stdout as it arrives.
 //!
 //! ```shell
 //! $ cargo run --example streaming --features reqwest -- config.toml
 //! ```
 //!
-//! Requires a TOML configuration file with your Anthropic API key.
-//!
-//! Enter messages line by line. Press Ctrl+D (EOF) to exit.
+//! Set `anthropic_api_key` in the TOML file. Enter messages line by line and
+//! press Ctrl+D (EOF) to exit.
 
 use std::{
-    env, fs,
+    env,
+    error::Error,
+    fs,
     io::{self, Write},
+    time::Duration,
 };
 
-use claus::anthropic::{Content, Delta, Message, Role, StreamEvent, StreamingMessage};
-use futures::stream::StreamExt;
-use reqwest_eventsource::{Event, EventSource};
+use claus::{
+    Api, MessagesRequestBuilder,
+    anthropic::{Content, Delta, Message, Role, StreamEvent},
+    deserialize_event,
+};
+use eventsource_stream2::Eventsource;
+use futures::TryStreamExt;
+use imbl::Vector;
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{ACCEPT, CONTENT_TYPE},
+    redirect::Policy,
+};
+use sec::Secret;
 use serde::Deserialize;
 
-/// Configuration structure for simple chat.
-/// Only requires the Anthropic API key - other fields are ignored.
-#[derive(Debug, Deserialize)]
+/// Credentials for the chat session.
+#[derive(Deserialize)]
 struct Config {
-    /// Anthropic API key for Claude access
-    anthropic_api_key: String,
+    /// Anthropic API key.
+    anthropic_api_key: Secret<String>,
 }
 
+/// Sends each turn once, adding only completed replies to the conversation.
 #[tokio::main]
-async fn main() {
-    // Read config from first command line argument, panic if not provided.
-    let config_file = env::args()
+async fn main() -> Result<(), Box<dyn Error>> {
+    let path = env::args_os()
         .nth(1)
-        .expect("requires argument: path to TOML config file");
+        .ok_or("usage: streaming CONFIG.toml")?;
+    // TOML diagnostics can include the source line containing the API key.
+    let config: Config = toml::from_str(&fs::read_to_string(path)?)
+        .map_err(|_| "invalid configuration: expected TOML with an anthropic_api_key string")?;
+    let api = Api::new(config.anthropic_api_key.reveal_into());
 
-    let client = reqwest::Client::new();
+    // Never replay a billable POST or forward the API key to a redirect target.
+    let client = Client::builder()
+        .retry(reqwest::retry::never())
+        .redirect(Policy::none())
+        .read_timeout(Duration::from_secs(120))
+        .build()?;
 
-    // Load configuration from TOML file
-    let config_content = fs::read_to_string(&config_file).expect("failed to read config file");
-    let config: Config = toml::from_str(&config_content).expect("failed to parse config TOML");
-
-    let api = claus::Api::new(config.anthropic_api_key);
-
-    let mut messages = im::Vector::new();
-    while let Some(input) = read_next_line() {
+    let mut messages = Vector::new();
+    while let Some(input) = read_next_line()? {
+        if input.trim().is_empty() {
+            continue;
+        }
         messages.push_back(Message::from_text(Role::User, input));
-
-        // Build the request, then send it.
-        let http_req = claus::MessagesRequestBuilder::new()
+        let response = MessagesRequestBuilder::new()
             .set_messages(messages.clone())
             .stream(true)
-            .build(&api);
-
-        let request_builder = http_req
-            .try_into_reqwest_builder(&client)
-            .expect("failed to create request builder");
-
-        let mut es = EventSource::new(request_builder).expect("failed to create event source");
-
-        let mut assistant_content = Vec::new();
-        let mut current_text = String::new();
-        let mut streaming_message: Option<StreamingMessage> = None;
-
-        while let Some(event) = es.next().await {
-            match event {
-                Ok(Event::Open) => {
-                    // Nothing to do here.
-                }
-                Ok(Event::Message(message)) => {
-                    // Parse the SSE message data using our deserialize_event function
-                    match claus::deserialize_event(message.data.as_bytes()) {
-                        Ok(stream_event) => match stream_event {
-                            StreamEvent::MessageStart { message } => {
-                                print!("Assistant: ");
-                                io::stdout().flush().expect("failed to flush stdout");
-                                streaming_message = Some(message);
-                            }
-                            StreamEvent::ContentBlockStart {
-                                index: _,
-                                content_block,
-                            } => {
-                                match content_block {
-                                    Content::Text { text } => {
-                                        // Display the start of a text message immediately.
-                                        print!("{}", text);
-                                        io::stdout().flush().expect("failed to flush stdout");
-                                        current_text.push_str(&text);
-                                    }
-                                    _ => {
-                                        eprintln!("Other content block: {:?}", content_block);
-                                    }
-                                }
-                            }
-                            StreamEvent::ContentBlockDelta { index, delta } => {
-                                match delta {
-                                    Delta::TextDelta { text } => {
-                                        // Display text immediately as it comes in
-                                        print!("{}", text);
-                                        io::stdout().flush().expect("failed to flush stdout");
-                                        current_text.push_str(&text);
-                                    }
-                                    other_delta => {
-                                        eprintln!(
-                                            "Other delta for block {}: {:?}",
-                                            index, other_delta
-                                        );
-                                    }
-                                }
-                            }
-                            StreamEvent::ContentBlockStop { index: _ } => {
-                                if !current_text.is_empty() {
-                                    // We are relying on the API sending content in order.
-                                    assistant_content
-                                        .push(Content::from_text(current_text.clone()));
-                                    current_text.clear();
-                                }
-                            }
-                            StreamEvent::MessageDelta { delta, usage: _ } => {
-                                // Apply the delta to our streaming message. Note that we don't
-                                // use the usage information at all, this is just a demonstration
-                                // of how to update the message.
-                                if let Some(ref mut msg) = streaming_message {
-                                    msg.update(delta);
-                                } else {
-                                    eprintln!(
-                                        "Received MessageDelta but no streaming message available"
-                                    );
-                                }
-                            }
-                            StreamEvent::MessageStop => {
-                                println!();
-                                break;
-                            }
-                            StreamEvent::Ping => {
-                                // We quietly accept pings.
-                            }
-                            StreamEvent::Error { error } => {
-                                eprintln!("Error event: {:?}", error);
-                                break;
-                            }
-                            StreamEvent::Unknown {
-                                event_type,
-                                contents,
-                            } => {
-                                eprintln!(
-                                    "Unknown event type: {:?}, contents: {:?}",
-                                    String::from_utf8_lossy(&event_type),
-                                    contents
-                                );
-                            }
-                        },
-                        Err(parse_err) => {
-                            eprintln!("Failed to parse event data: {}", parse_err);
-                            eprintln!("Raw data: {}", message.data);
-                        }
-                    }
-                }
-                Err(err) => {
-                    eprintln!("Error: {}", err);
-                    break;
-                }
-            }
-        }
-
-        // Add the complete assistant message to our conversation history
-        if !assistant_content.is_empty() {
-            let assistant_message = Message {
-                role: Role::Assistant,
-                content: assistant_content,
-            };
-            messages.push_back(assistant_message);
-        }
+            .build(&api)
+            .try_into_reqwest_builder(&client)?
+            .header(ACCEPT, "text/event-stream")
+            .send()
+            .await?;
+        messages.push_back(stream_reply(response).await?);
     }
+    Ok(())
 }
 
-/// Helper function that shows a prompt and reads a line from stdin.
-fn read_next_line() -> Option<String> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let mut input = String::new();
-
-    stdout.write_all(b"You: ").expect("stdout failed to write");
-    stdout.flush().expect("stdout failed to flush");
-    if stdin.read_line(&mut input).expect("stdin failed to read") == 0 {
-        None
-    } else {
-        Some(input)
+/// Prints text as it arrives and returns the reply only after `message_stop`.
+async fn stream_reply(response: Response) -> Result<Message, Box<dyn Error>> {
+    if response.status() != StatusCode::OK {
+        return Err(format!("unexpected HTTP status: {}", response.status()).into());
     }
+    let media_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next());
+    if !media_type.is_some_and(|ty| ty.trim().eq_ignore_ascii_case("text/event-stream")) {
+        return Err("expected a text/event-stream response".into());
+    }
+
+    let mut events = response.bytes_stream().eventsource();
+    let mut stdout = io::stdout();
+    let mut reply = None;
+    let mut current_text = None;
+    while let Some(event) = events.try_next().await? {
+        let (index, mut text) = match deserialize_event(event.data.as_bytes())? {
+            StreamEvent::MessageStart { message, .. } => {
+                if reply.replace(message).is_some() {
+                    return Err("unexpected second message_start".into());
+                }
+                stdout.write_all(b"Assistant: ")?;
+                stdout.flush()?;
+                continue;
+            }
+            StreamEvent::ContentBlockStart {
+                index,
+                content_block: Content::Text { text, .. },
+                ..
+            } => {
+                if reply.is_none() || current_text.is_some() {
+                    return Err("unexpected text block start".into());
+                }
+                current_text = Some((index, String::new()));
+                (index, text)
+            }
+            StreamEvent::ContentBlockDelta {
+                index,
+                delta: Delta::TextDelta { text, .. },
+                ..
+            } => (index, text),
+            StreamEvent::ContentBlockStop { index, .. } => {
+                if let Some((i, text)) = current_text.take() {
+                    if i != index {
+                        return Err("unexpected content block index".into());
+                    }
+                    if !text.is_empty() {
+                        let message = reply.as_mut().ok_or("missing message_start")?;
+                        message.content.push(Content::from_text(text));
+                    }
+                }
+                continue;
+            }
+            StreamEvent::MessageDelta { delta, .. } => {
+                reply.as_mut().ok_or("missing message_start")?.update(delta);
+                continue;
+            }
+            StreamEvent::MessageStop => {
+                let message = reply.ok_or("missing message_start")?;
+                if current_text.is_some() || message.content.is_empty() {
+                    return Err("expected a complete text reply".into());
+                }
+                writeln!(stdout)?;
+                return Ok(Message {
+                    role: message.role,
+                    content: message.content,
+                });
+            }
+            StreamEvent::Error { error, .. } => {
+                return Err(format!("streaming API error: {:?}", error.kind).into());
+            }
+            _ => continue,
+        };
+        let (_, block) = current_text
+            .as_mut()
+            .filter(|(i, _)| *i == index)
+            .ok_or("text delta without a matching block")?;
+        block.push_str(&text);
+        // Strip terminal control characters from the display, not the history.
+        text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+        stdout.write_all(text.as_bytes())?;
+        stdout.flush()?;
+    }
+    Err("stream ended before message_stop".into())
+}
+
+/// Prompts for the next message, returning `None` at EOF.
+fn read_next_line() -> io::Result<Option<String>> {
+    let mut stdout = io::stdout();
+    stdout.write_all(b"You: ")?;
+    stdout.flush()?;
+    let mut input = String::new();
+    let bytes = io::stdin().read_line(&mut input)?;
+    Ok((bytes != 0).then_some(input))
 }

@@ -1,55 +1,64 @@
 [package]
 name = "claus"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.95"
 authors = ["Marc Brinkmann <git@marcbrinkmann.de>"]
-description = "An I/O less Anthropic API implementation"
+description = "A sans-I/O client for Anthropic's Messages API and Claude CLI protocols"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/mbr/claus-rs"
 documentation = "https://docs.rs/claus"
+keywords = ["anthropic", "claude", "llm", "sans-io", "streaming"]
+categories = ["api-bindings", "command-line-utilities"]
+include = ["/src/**", "/examples/**", "/config.example.toml", "/README.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []
-reqwest = ["dep:reqwest"]
+cli = ["dep:crossterm"]
+reqwest = ["dep:http", "dep:reqwest"]
 reqwest-blocking = ["reqwest", "reqwest/blocking"]
 uuid = ["dep:uuid"]
 
+[[bin]]
+name = "claus-pretty-print"
+required-features = ["cli"]
+
 [[example]]
 name = "simple_chat"
-path = "examples/simple_chat.rs"
 required-features = ["reqwest-blocking"]
 
 [[example]]
 name = "streaming"
-path = "examples/streaming.rs"
 required-features = ["reqwest"]
 
 [[example]]
 name = "assistant"
-path = "examples/assistant/main.rs"
 required-features = ["reqwest-blocking"]
 
-[[example]]
-name = "pretty_print"
-path = "examples/pretty_print.rs"
-
 [dependencies]
-reqwest = { version = "0.12.19", optional = true }
+crossterm = { version = "0.29", optional = true, default-features = false, features = ["windows"] }
+http = { version = "1", optional = true }
+imbl = { version = "7.1", features = ["serde"] }
+reqwest = { version = "0.13.6", optional = true, default-features = false, features = ["rustls"] }
+schemars = "1.2"
+sec = "1.1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+thiserror = "2"
 uuid = { version = "1", optional = true }
-im = { version = "15.1", features = ["serde"] }
-schemars = "0.8"
-serde = { version = "1.0.219", features = ["rc"] }
-serde_json = "1.0.140"
-thiserror = "2.0.12"
 
 [dev-dependencies]
-# reqwest = { workspace = true, features = ["blocking"] }
-reedline = "0.35"
-crossterm = "0.28"
-chrono = { version = "0.4", features = ["serde"] }
-toml = "0.8"
-reqwest-eventsource = "0.6.0"
-html2text = "0.13"
+crossterm = "0.29"
+eventsource-stream2 = "0.4"
 futures = "0.3"
-tokio = { version = "1.45.1", features = ["macros", "rt-multi-thread"] }
+html2text = "0.17.5"
+jiff = "1.1"
+reedline = "0.54"
+reqwest = { version = "0.13.6", default-features = false, features = ["query", "stream"] }
+sec = { version = "1.1", features = ["deserialize"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+toml = "1.2"

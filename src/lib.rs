@@ -1,491 +1,299 @@
 #![doc = include_str!("../README.md")]
 
-/// Make it easier for users to hold shared message histories, if necessary.
-pub use im;
-pub use schemars;
-
 pub mod anthropic;
 pub mod claudio;
 pub mod conversation;
 pub mod http_request;
 
-use std::sync::Arc;
+use std::{any::type_name, sync::Arc};
 
-use crate::{anthropic::ApiResponse, http_request::HttpRequest};
+use imbl::Vector;
+use sec::Secret;
 
-/// A client for the Anthropic API.
-///
-/// The [`Api`] struct holds configuration necessary to make API requests. Create one using
-/// [`Api::new`] with your API key, then use it to build requests with types like
-/// [`MessagesRequestBuilder`].
+use crate::{
+    anthropic::{ApiResponse, Message, MessagesBody, Role, StreamEvent, Tool},
+    http_request::HttpRequest,
+};
+
+/// Configures requests to the Anthropic API without opening a connection.
 #[derive(Clone, Debug)]
 pub struct Api {
-    /// The Anthropic API key.
-    api_key: Arc<str>,
-    /// The default model to use for requests.
+    /// Authenticates requests to the configured endpoint.
+    api_key: Secret<Arc<str>>,
+    /// Model used unless overridden for a request.
     default_model: Arc<str>,
-    /// The default maximum number of tokens for responses.
+    /// Output token budget used unless overridden for a request.
     default_max_tokens: u32,
-    /// The API endpoint host (without protocol or path).
+    /// Host that will receive the API key and request body.
     endpoint_host: Arc<str>,
 }
 
 impl Api {
-    /// Creates a new [`Api`] client with the given API key.
-    ///
-    /// Requires a valid Anthropic API key. If you do not have one, you can get one from
-    /// [Anthropic's console](https://console.anthropic.com/settings/keys).
-    pub fn new<S: Into<Arc<str>>>(api_key: S) -> Self {
+    /// Configures the client with an [API key](https://console.anthropic.com/settings/keys).
+    pub fn new(api_key: impl Into<Arc<str>>) -> Self {
         Self {
-            api_key: api_key.into(),
+            api_key: Secret::new(api_key.into()),
             default_model: Arc::from(anthropic::DEFAULT_MODEL),
             default_max_tokens: 1024,
             endpoint_host: Arc::from(anthropic::DEFAULT_ENDPOINT_HOST),
         }
     }
 
-    /// Sets the default model to use for requests.
-    ///
-    /// If not set, [`anthropic::DEFAULT_MODEL`] will be used.
-    pub fn default_model<S: Into<Arc<str>>>(mut self, model: S) -> Self {
+    /// Overrides [`anthropic::DEFAULT_MODEL`] for subsequent requests.
+    pub fn default_model(mut self, model: impl Into<Arc<str>>) -> Self {
         self.default_model = model.into();
         self
     }
 
-    /// Sets the default maximum tokens for responses.
-    ///
-    /// Responses will be cut off at this number of tokens, but may end earlier if the model
-    /// decides to do so.
-    ///
-    /// If not set, the default is 1024.
+    /// Sets the maximum number of output tokens per request.
     pub fn default_max_tokens(mut self, max_tokens: u32) -> Self {
         self.default_max_tokens = max_tokens;
         self
     }
 
-    /// Sets the API endpoint host.
+    /// Sets a trusted endpoint host without a scheme or path.
     ///
-    /// This can only be a hostname, not a full URL.
-    ///
-    /// If not set, [`anthropic::DEFAULT_ENDPOINT_HOST`] will be used.
-    pub fn endpoint_host<S: Into<Arc<str>>>(mut self, endpoint_host: S) -> Self {
+    /// Requests to this host include the API key.
+    pub fn endpoint_host(mut self, endpoint_host: impl Into<Arc<str>>) -> Self {
         self.endpoint_host = endpoint_host.into();
         self
     }
-
-    /// Creates the required headers for any API request.
-    fn create_default_headers(&self) -> Vec<(&'static str, Arc<str>)> {
-        vec![
-            ("content-type", Arc::from("application/json")),
-            ("anthropic-version", Arc::from(anthropic::ANTHROPIC_VERSION)),
-            ("x-api-key", self.api_key.clone()),
-        ]
-    }
 }
 
-/// Request builder for the `messages` endpoint.
+/// Builds a request for the Messages API.
 ///
-/// This builder is used to construct [`HttpRequest`]s for the `messages` endpoint. Once sent,
-/// you should expect to receive a [`crate::anthropic::MessagesResponse`] from the API, see
-/// [`crate::anthropic::deserialize_response`] for details.
-#[derive(Debug)]
+/// Parse the response with [`deserialize_response`] or, for streaming requests,
+/// pass each server-sent event's data to [`deserialize_event`].
+#[derive(Debug, Default)]
 pub struct MessagesRequestBuilder {
-    /// The model to use for the request.
-    ///
-    /// If none is provided, the default model will be used.
+    /// Per-request model override.
     model: Option<String>,
-    /// The maximum number of tokens for the response.
-    ///
-    /// If none is provided, the default max tokens will be used.
+    /// Per-request output token budget.
     max_tokens: Option<u32>,
-    /// The system prompt for the conversation.
+    /// Instructions for the conversation.
     system: Option<Arc<str>>,
-    /// The messages to send.
-    messages: im::Vector<anthropic::Message>,
-    /// Tools available for the model to use.
-    tools: Option<im::Vector<anthropic::Tool>>,
-    /// Whether to stream the response.
+    /// Conversation history including the current turn.
+    messages: Vector<Message>,
+    /// Tools available to the model.
+    tools: Option<Vector<Tool>>,
+    /// Whether to request server-sent events.
     stream: bool,
-    // Note: Missing: container, mcp_servers, metadata, service_tier,
-    //                stop_sequences, temperature, thinking,
-    //                tool_choice, top_k, top_p
-}
-
-impl Default for MessagesRequestBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl MessagesRequestBuilder {
-    /// Creates a new message request builder.
+    /// Starts a request with an empty message history.
     pub fn new() -> Self {
-        Self {
-            model: None,
-            max_tokens: None,
-            system: None,
-            messages: im::Vector::new(),
-            tools: None,
-            stream: false,
-        }
+        Self::default()
     }
 
-    /// Sets the model for the request.
-    ///
-    /// If not set, uses the default model set by [`Api`].
-    pub fn model<S: Into<String>>(mut self, model: S) -> Self {
+    /// Overrides the model configured in [`Api`].
+    pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
     }
 
-    /// Sets the maximum tokens for the request.
-    ///
-    /// If not set, uses the default max tokens set by [`Api`].
+    /// Overrides the output token budget configured in [`Api`].
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
     }
 
-    /// Sets the system prompt for the request.
-    ///
-    /// A system prompt is a message that will always be sent to the model at the beginning of the
-    /// conversation. See [Anthropic's documentation](https://docs.anthropic.com/en/api/system-prompts) for
-    /// more details.
-    ///
-    /// If not set, no system prompt is included in the request.
-    pub fn system<S: Into<Arc<str>>>(mut self, system: S) -> Self {
+    /// Sets the system prompt for the conversation.
+    pub fn system(mut self, system: impl Into<Arc<str>>) -> Self {
         self.system = Some(system.into());
         self
     }
 
-    /// Appends a message to the request.
-    pub fn push(mut self, message: anthropic::Message) -> Self {
+    /// Appends a complete message.
+    pub fn push(mut self, message: Message) -> Self {
         self.messages.push_back(message);
         self
     }
 
-    /// Constructs and appends a message to the request.
-    ///
-    /// This is a convenience method to construct a [`Message`] with a single text [`Content`].
-    pub fn push_message<S: Into<String>>(self, role: anthropic::Role, text: S) -> Self {
-        let message = anthropic::Message::from_text(role, text);
-        self.push(message)
+    /// Appends a [`Message`] containing a single text block.
+    pub fn push_message(self, role: Role, text: impl Into<String>) -> Self {
+        self.push(Message::from_text(role, text))
     }
 
-    /// Replace all messages in the request with given messages.
-    pub fn set_messages(mut self, messages: im::Vector<anthropic::Message>) -> Self {
-        self.messages = messages;
+    /// Replaces the conversation history.
+    pub fn set_messages(mut self, messages: impl Into<Vector<Message>>) -> Self {
+        self.messages = messages.into();
         self
     }
 
-    /// Sets the tools available for the model to use.
-    pub fn set_tools<T: Into<im::Vector<anthropic::Tool>>>(mut self, tools: T) -> Self {
+    /// Replaces the set of tools available to the model.
+    pub fn set_tools(mut self, tools: impl Into<Vector<Tool>>) -> Self {
         self.tools = Some(tools.into());
         self
     }
 
-    /// Sets whether to stream the response.
+    /// Requests server-sent events instead of a single JSON response.
     pub fn stream(mut self, stream: bool) -> Self {
         self.stream = stream;
         self
     }
 
-    /// Builds the HTTP request.
+    /// Builds an authenticated request for the caller's HTTP transport.
     ///
-    /// The resulting [`HttpRequest`] can be sent to the API using a suitable HTTP client.
+    /// # Panics
+    ///
+    /// Panics if the request body cannot be serialized as JSON.
     pub fn build(&self, api: &Api) -> HttpRequest {
-        let mut headers = api.create_default_headers();
-
-        if let Some(model) = &self.model {
-            headers.push(("anthropic-model", Arc::from(model.as_str())));
-        } else {
-            headers.push(("anthropic-model", api.default_model.clone()));
-        }
-
-        if let Some(max_tokens) = self.max_tokens {
-            headers.push(("max-tokens", Arc::from(max_tokens.to_string())));
-        } else {
-            headers.push(("max-tokens", Arc::from(api.default_max_tokens.to_string())));
-        }
-
-        let body = {
-            let model = if let Some(ref model) = self.model {
-                model.as_str()
-            } else {
-                &api.default_model
-            };
-
-            let system = self.system.as_deref();
-
-            let body = anthropic::MessagesBody {
-                model,
-                max_tokens: self.max_tokens.unwrap_or(api.default_max_tokens),
-                system,
-                messages: &self.messages,
-                tools: self.tools.as_ref(),
-                stream: self.stream,
-            };
-
-            serde_json::to_string(&body).expect("failed to serialize messages")
+        let body = MessagesBody {
+            model: self.model.as_deref().unwrap_or(&api.default_model),
+            max_tokens: self.max_tokens.unwrap_or(api.default_max_tokens),
+            system: self.system.as_deref(),
+            messages: &self.messages,
+            tools: self.tools.as_ref(),
+            stream: self.stream,
         };
 
         HttpRequest {
             host: api.endpoint_host.to_string(),
-            path: "/v1/messages".to_string(),
+            path: "/v1/messages".to_owned(),
             method: "POST",
-            headers,
-            body,
+            headers: vec![
+                ("content-type", Arc::from("application/json")),
+                ("anthropic-version", Arc::from(anthropic::ANTHROPIC_VERSION)),
+                ("x-api-key", Arc::clone(api.api_key.reveal())),
+            ],
+            body: serde_json::to_string(&body).expect("failed to serialize messages"),
         }
     }
 }
 
-/// A unified error for responses from the API.
+/// Describes a failure to decode or act on an API response.
 #[derive(Debug, thiserror::Error)]
 pub enum ResponseError {
-    /// The given JSON could not be parsed.
-    #[error("Deserialization error: {0}")]
-    Serde(#[from] serde_json::Error),
-    /// The API returned an explicit error (see [`anthropic::ApiError`]).
-    #[error("API error: {0}")]
-    Api(#[from] anthropic::ApiError),
-    /// The API returned a response, but it was not the expected type.
-    #[error("Unexpected response type")]
+    /// The response was not a valid API payload.
+    #[error("invalid API response")]
+    Serde(#[source] serde_json::Error),
+    /// The server rejected the request.
+    #[error("{0}")]
+    Api(#[source] anthropic::ApiError),
+    /// The model's output failed schema enforcement and must not be executed.
+    #[error("output failed schema enforcement")]
+    SchemaEnforcementFailed,
+    /// The server returned a different kind of response than requested.
+    #[error("expected {expected}, received {actual}")]
     UnexpectedResponseType {
+        /// Rust type requested by the caller.
         expected: &'static str,
+        /// Response type on the wire.
         actual: &'static str,
     },
 }
 
-/// Deserializes an Anthropic API response from JSON.
+/// Deserializes an API response, distinguishing API errors from invalid JSON.
 ///
-/// This is the central low-level entry point for parsing responses from the API.
+/// For the Messages API, request an [`anthropic::MessagesResponse`].
+/// Responses that fail schema enforcement are rejected before the caller can
+/// execute any tool calls. Deserialize [`ApiResponse`] directly to inspect them.
 pub fn deserialize_response<T>(json: &str) -> Result<T, ResponseError>
 where
     T: TryFrom<ApiResponse, Error = ()>,
 {
-    let api_response: ApiResponse = serde_json::from_str(json)?;
-
-    match api_response {
+    match serde_json::from_str(json).map_err(ResponseError::Serde)? {
         ApiResponse::Error { error } => Err(ResponseError::Api(error)),
-        other => {
-            let kind = other.kind();
-            other
+        ApiResponse::Message(message)
+            if message.stop_reason == anthropic::StopReason::SchemaEnforcementFailed =>
+        {
+            Err(ResponseError::SchemaEnforcementFailed)
+        }
+        response => {
+            let actual = response.kind();
+            response
                 .try_into()
                 .map_err(|()| ResponseError::UnexpectedResponseType {
-                    expected: std::any::type_name::<T>(),
-                    actual: kind,
+                    expected: type_name::<T>(),
+                    actual,
                 })
         }
     }
 }
 
-/// Deserializes a streaming event from JSON.
+/// Deserializes the joined `data` fields of one server-sent event.
 ///
-/// Used to deserialize Server Sent Events that will be returned from the Anthropic API if `stream`
-/// is set to `true`. Splitting and pre-parsing the events must be done by the caller (i.e. the
-/// `event:` and `data:` prefixes must have been removed and multiline events joined).
-///
-/// The event type is determined from the JSON data itself via the "type" field, it does not rely
-/// on the `event` part of the SSE stream event.
-///
-/// # Example
+/// The event type comes from the JSON payload, not the SSE `event` field.
 ///
 /// ```
-/// # use claus::deserialize_event;
-/// # use claus::anthropic::StreamEvent;
-/// let json = br#"{"type": "ping"}"#;
-/// let event: StreamEvent = deserialize_event(json).unwrap();
-/// match event {
-///     StreamEvent::Ping => println!("Received ping"),
-///     _ => {}
-/// }
+/// use claus::{anthropic::StreamEvent, deserialize_event};
+///
+/// let event = deserialize_event(br#"{"type":"ping"}"#)?;
+/// assert!(matches!(event, StreamEvent::Ping));
+/// # Ok::<(), serde_json::Error>(())
 /// ```
-pub fn deserialize_event(data: &[u8]) -> Result<anthropic::StreamEvent, serde_json::Error> {
-    // First, try to deserialize normally
-    match serde_json::from_slice(data) {
-        Ok(event) => Ok(event),
-        Err(original_error) => {
-            // If that fails, try to parse as a generic Value and extract the type
-            let contents: serde_json::Value = serde_json::from_slice(data)?;
-
-            if let Some(event_type) = contents.get("type").and_then(|v| v.as_str()) {
-                Ok(anthropic::StreamEvent::Unknown {
-                    event_type: event_type.as_bytes().to_vec(),
-                    contents,
-                })
-            } else {
-                Err(original_error)
-            }
-        }
-    }
+pub fn deserialize_event(data: &[u8]) -> Result<StreamEvent, serde_json::Error> {
+    serde_json::from_slice(data)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        anthropic::{ApiError, Content, MessagesResponse, Role, StopReason},
-        deserialize_response,
-    };
+    use schemars::JsonSchema;
+    use serde_json::{Value, json};
 
-    #[test]
-    fn test_api_response_error_deserialization() {
-        let json = r#"{
-  "type": "error",
-  "error": {
-    "type": "not_found_error",
-    "message": "The requested resource could not be found."
-  }
-}"#;
+    use super::{Api, MessagesRequestBuilder, ResponseError, deserialize_response};
+    use crate::anthropic::{ApiErrorKind, MessagesResponse, Role, Tool};
 
-        let result: Result<MessagesResponse, _> = deserialize_response(json);
-
-        assert!(result.is_err());
-        if let Err(super::ResponseError::Api(api_error)) = result {
-            assert!(matches!(api_error, ApiError::NotFoundError));
-        } else {
-            panic!("Expected Api error");
-        }
+    /// Input schema for a location-based tool.
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct WeatherInput {
+        /// City to look up.
+        location: String,
+        /// Optional temperature scale.
+        unit: Option<String>,
     }
 
     #[test]
-    fn test_api_response_invalid_request_deserialization() {
-        let json = r#"{
-  "error": {
-    "message": "Invalid request",
-    "type": "invalid_request_error"
-  },
-  "type": "error"
-}"#;
+    fn request_overrides_and_tools_are_in_the_json_body() {
+        let api = Api::new("test-key").endpoint_host("example.org");
+        let tool = Tool::new::<WeatherInput, _, _>("weather", "Check the weather");
+        let request = MessagesRequestBuilder::new()
+            .model("test-model")
+            .max_tokens(512)
+            .system("Use the tools.")
+            .set_tools(vec![tool])
+            .push_message(Role::User, "Weather in Berlin?")
+            .stream(true)
+            .build(&api);
 
-        let result: Result<MessagesResponse, _> = deserialize_response(json);
-
-        assert!(result.is_err());
-        if let Err(super::ResponseError::Api(api_error)) = result {
-            assert!(matches!(api_error, ApiError::InvalidRequestError));
-        } else {
-            panic!("Expected Api error");
-        }
+        assert_eq!(request.host, "example.org");
+        let body: Value = serde_json::from_str(&request.body).expect("valid request");
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["max_tokens"], 512);
+        assert_eq!(body["system"], "Use the tools.");
+        assert_eq!(body["stream"], true);
+        assert_eq!(
+            body["messages"],
+            json!([{
+                "role": "user", "content": [{"type": "text", "text": "Weather in Berlin?"}]
+            }])
+        );
+        let tool = &body["tools"][0];
+        assert_eq!(tool["name"], "weather");
+        assert_eq!(tool["input_schema"]["required"], json!(["location"]));
+        assert_eq!(
+            tool["input_schema"]["properties"]["location"]["type"],
+            "string"
+        );
     }
 
     #[test]
-    fn test_api_response_message_deserialization() {
-        let json = r#"{
-  "content": [
-    {
-      "text": "Hi! My name is Claude.",
-      "type": "text"
-    }
-  ],
-  "id": "msg_013Zva2CMHLNnXjNJJKqJ2EF",
-  "model": "claude-3-7-sonnet-20250219",
-  "role": "assistant",
-  "stop_reason": "end_turn",
-  "stop_sequence": null,
-  "type": "message",
-  "usage": {
-    "input_tokens": 2095,
-    "output_tokens": 503
-  }
-}"#;
-
-        let response: MessagesResponse =
-            deserialize_response(json).expect("should deserialize API message response");
-
-        assert_eq!(response.id, "msg_013Zva2CMHLNnXjNJJKqJ2EF");
-        assert_eq!(response.model, "claude-3-7-sonnet-20250219");
-        assert!(matches!(response.message.role, Role::Assistant));
-        assert_eq!(response.stop_reason, StopReason::EndTurn);
-        assert_eq!(response.stop_sequence, None);
-        assert_eq!(response.usage.input_tokens, 2095);
-        assert_eq!(response.usage.output_tokens, 503);
-        assert_eq!(response.message.content.len(), 1);
-
-        let Content::Text { text } = &response.message.content[0] else {
-            panic!("should be text");
+    fn server_errors_preserve_the_kind_and_explanation() {
+        let response =
+            r#"{"type":"error","error":{"type":"not_found_error","message":"No such model"}}"#;
+        let Err(ResponseError::Api(error)) = deserialize_response::<MessagesResponse>(response)
+        else {
+            panic!("expected a structured API error");
         };
-        assert_eq!(text, "Hi! My name is Claude.");
+        assert!(matches!(error.kind, ApiErrorKind::NotFoundError));
+        assert_eq!(error.message, "No such model");
     }
 
     #[test]
-    fn test_messages_request_builder_with_system_prompt() {
-        let api = super::Api::new("test-api-key");
-
-        let http_request = super::MessagesRequestBuilder::new()
-            .system("You are a helpful assistant.")
-            .push_message(super::anthropic::Role::User, "Hello!")
-            .build(&api);
-
-        assert_eq!(http_request.method, "POST");
-        assert_eq!(http_request.path, "/v1/messages");
-        assert_eq!(http_request.host, "api.anthropic.com");
-
-        // Verify the body contains the system prompt
-        assert!(
-            http_request
-                .body
-                .contains("\"system\":\"You are a helpful assistant.\"")
-        );
-        assert!(http_request.body.contains("\"messages\":["));
-        assert!(http_request.body.contains("\"role\":\"user\""));
-        assert!(http_request.body.contains("\"text\":\"Hello!\""));
-    }
-
-    #[test]
-    fn test_messages_request_builder_with_tools() {
-        use schemars::JsonSchema;
-
-        #[derive(JsonSchema)]
-        #[allow(dead_code)]
-        struct WeatherInput {
-            /// The city and state, e.g. San Francisco, CA
-            location: String,
-            /// Unit for the output - one of (celsius, fahrenheit)
-            unit: Option<String>,
-        }
-
-        let api = super::Api::new("test-api-key");
-
-        // Create a weather tool
-        let weather_tool = super::anthropic::Tool::new::<WeatherInput, _, _>(
-            "get_weather",
-            "Get the current weather in a given location",
-        );
-
-        let tools = im::vector![weather_tool];
-
-        let http_request = super::MessagesRequestBuilder::new()
-            .push_message(
-                super::anthropic::Role::User,
-                "What's the weather in San Francisco?",
-            )
-            .set_tools(tools)
-            .build(&api);
-
-        assert_eq!(http_request.method, "POST");
-        assert_eq!(http_request.path, "/v1/messages");
-        assert_eq!(http_request.host, "api.anthropic.com");
-
-        // Verify the body contains the tools
-        assert!(http_request.body.contains("\"tools\":["));
-        assert!(http_request.body.contains("\"name\":\"get_weather\""));
-        assert!(
-            http_request
-                .body
-                .contains("\"description\":\"Get the current weather in a given location\"")
-        );
-        assert!(http_request.body.contains("\"input_schema\""));
-        assert!(http_request.body.contains("\"properties\""));
-        assert!(http_request.body.contains("\"location\""));
-        assert!(http_request.body.contains("\"unit\""));
-        assert!(http_request.body.contains("\"required\":[\"location\"]"));
-
-        // Verify the message is also present
-        assert!(http_request.body.contains("\"messages\":["));
-        assert!(http_request.body.contains("\"role\":\"user\""));
-        assert!(
-            http_request
-                .body
-                .contains("\"What's the weather in San Francisco?\"")
-        );
+    fn formatting_the_client_does_not_expose_credentials() {
+        let api = Api::new("private-credential");
+        assert!(!format!("{api:?}").contains("private-credential"));
     }
 }

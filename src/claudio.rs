@@ -1,12 +1,13 @@
-//! CLI wrapper for spawning the `claude` command.
+//! Builds `claude` commands and parses their output.
 //!
-//! Provides a builder for constructing [`std::process::Command`] instances. The builder
-//! configures command-line arguments for session management, permissions, MCP servers, and I/O
-//! formats.
+//! [`CliBuilder`] configures a [`Command`] without spawning it. Use [`protocol`]
+//! to exchange newline-delimited JSON with the process.
 
 pub mod protocol;
 
 use std::{collections::HashMap, path::PathBuf, process::Command};
+
+use sec::Secret;
 
 /// Joins an iterator of string-like items with commas.
 fn join_args<I, T>(args: I) -> String
@@ -21,43 +22,22 @@ where
 }
 
 /// Permission mode for tool execution.
-///
-/// The CLI also reads permission settings from `~/.claude/settings.json` and project-level
-/// `.claude/settings.json` files.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PermissionMode {
-    /// Standard permission behavior with prompts.
-    ///
-    /// Unsuitable for non-interactive use since the CLI may hang waiting for user input.
-    /// Use [`DontAsk`](Self::DontAsk) for headless/CI environments.
+    /// Leaves the choice of mode to the CLI and its settings.
     #[default]
     Default,
-    /// Auto-accept file edits, prompt for other tools.
-    ///
-    /// Auto-approves reads, file edits, and common filesystem Bash commands (`mkdir`, `touch`,
-    /// `rm`, `rmdir`, `mv`, `cp`, `sed`). Other Bash commands and network requests still prompt.
+    /// Automatically approves file edits and common filesystem commands.
     AcceptEdits,
-    /// Allow all tools without prompts.
-    ///
-    /// Equivalent to `--dangerously-skip-permissions`. Only use in isolated environments
-    /// (containers, VMs) without internet access.
+    /// Uses the CLI's classifier to review actions that would prompt.
+    Auto,
+    /// Bypasses permission checks. Use only in an isolated environment.
     BypassPermissions,
-    /// Delegate permission decisions to an MCP tool.
-    ///
-    /// Routes permission prompts to the MCP tool specified by
-    /// [`CliBuilder::permission_prompt_tool`]. The tool receives permission requests and must
-    /// return `{"behavior": "allow"}` or `{"behavior": "deny", "message": "..."}`. Useful for
-    /// implementing custom approval logic or organizational security policies.
-    Delegate,
-    /// Deny tools unless pre-approved via allowed tools, settings, or hooks.
-    ///
-    /// Recommended for CI pipelines and non-interactive use. Auto-denies anything that would
-    /// prompt; only pre-approved tools and read-only Bash commands execute.
+    /// Denies actions that would require a permission prompt.
     DontAsk,
-    /// Exploration mode for research without edits.
-    ///
-    /// Claude can read files and run shell commands to explore, but cannot edit source files.
-    /// Permission prompts still apply as in [`Default`](Self::Default) mode.
+    /// Requests standard permission prompts even if settings specify another mode.
+    Manual,
+    /// Explores and plans changes before implementation.
     Plan,
 }
 
@@ -67,9 +47,10 @@ impl PermissionMode {
         match self {
             PermissionMode::Default => "default",
             PermissionMode::AcceptEdits => "acceptEdits",
+            PermissionMode::Auto => "auto",
             PermissionMode::BypassPermissions => "bypassPermissions",
-            PermissionMode::Delegate => "delegate",
             PermissionMode::DontAsk => "dontAsk",
+            PermissionMode::Manual => "manual",
             PermissionMode::Plan => "plan",
         }
     }
@@ -80,22 +61,15 @@ impl PermissionMode {
 /// Only applies when using [`CliBuilder::print`] mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OutputFormat {
-    /// Plain text output.
-    ///
-    /// Returns the final response as plain text. Best for simple scripting where you just need
-    /// the result.
+    /// Plain text response.
     #[default]
     Text,
-    /// Single JSON result.
-    ///
-    /// Returns the final `result` message as a single JSON object - the same structure as the
-    /// last message in [`StreamJson`](Self::StreamJson).
+    /// Single JSON result when verbose output is disabled.
     Json,
     /// Newline-delimited JSON stream.
     ///
-    /// Emits one JSON object per line as events occur. Required [`CliBuilder::verbose`]
-    /// to be set.
-    // TODO: Explain how to parse the format here!
+    /// Enable [`CliBuilder::verbose`] and pass each line to
+    /// [`protocol::parse_line`] or all output to [`protocol::parse_output`].
     StreamJson,
 }
 
@@ -115,13 +89,13 @@ impl OutputFormat {
 /// Only applies when using [`CliBuilder::print`] mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InputFormat {
-    /// Plain text input via `-p` flag or stdin.
+    /// Plain text input via a positional argument or stdin.
     #[default]
     Text,
     /// Newline-delimited JSON stream on stdin.
     ///
-    /// Enables bidirectional communication for interactive sessions.
-    // TODO: Explain how to use input format.
+    /// Pair with [`OutputFormat::StreamJson`] and write one serialized
+    /// [`protocol::InputMessage`] per line.
     StreamJson,
 }
 
@@ -180,11 +154,11 @@ pub struct StdioMcpServer {
     /// Server name (key in `mcpServers` object).
     name: String,
     /// Command to execute.
-    command: String,
+    command: Secret<String>,
     /// Command arguments.
-    args: Vec<String>,
+    args: Secret<Vec<String>>,
     /// Environment variables.
-    env: HashMap<String, String>,
+    env: Secret<HashMap<String, String>>,
 }
 
 impl StdioMcpServer {
@@ -192,9 +166,9 @@ impl StdioMcpServer {
     pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            command: command.into(),
-            args: Vec::new(),
-            env: HashMap::new(),
+            command: Secret::new(command.into()),
+            args: Secret::default(),
+            env: Secret::default(),
         }
     }
 
@@ -204,32 +178,35 @@ impl StdioMcpServer {
         I: IntoIterator<Item = T>,
         T: Into<String>,
     {
-        self.args = args.into_iter().map(Into::into).collect();
+        self.args = Secret::new(args.into_iter().map(Into::into).collect());
         self
     }
 
     /// Adds a single command argument.
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
-        self.args.push(arg.into());
+        self.args.as_mut().reveal_into().push(arg.into());
         self
     }
 
     /// Adds an environment variable.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.env.insert(key.into(), value.into());
+        self.env
+            .as_mut()
+            .reveal_into()
+            .insert(key.into(), value.into());
         self
     }
 
     /// Returns the server definition as a JSON value.
     fn to_value(&self) -> serde_json::Value {
         let mut obj = serde_json::json!({
-            "command": self.command
+            "command": self.command.reveal()
         });
-        if !self.args.is_empty() {
-            obj["args"] = serde_json::json!(self.args);
+        if !self.args.reveal().is_empty() {
+            obj["args"] = serde_json::json!(self.args.reveal());
         }
-        if !self.env.is_empty() {
-            obj["env"] = serde_json::json!(self.env);
+        if !self.env.reveal().is_empty() {
+            obj["env"] = serde_json::json!(self.env.reveal());
         }
         obj
     }
@@ -238,12 +215,12 @@ impl StdioMcpServer {
 /// HTTP-based MCP server configuration.
 #[derive(Clone, Debug)]
 pub struct HttpMcpServer {
-    /// Server name (key in mcpServers object).
+    /// Server name (key in `mcpServers` object).
     name: String,
     /// Server URL.
-    url: String,
+    url: Secret<String>,
     /// HTTP headers.
-    headers: HashMap<String, String>,
+    headers: Secret<HashMap<String, String>>,
 }
 
 impl HttpMcpServer {
@@ -251,14 +228,17 @@ impl HttpMcpServer {
     pub fn new(name: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            url: url.into(),
-            headers: HashMap::new(),
+            url: Secret::new(url.into()),
+            headers: Secret::default(),
         }
     }
 
     /// Adds an HTTP header.
     pub fn header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.insert(key.into(), value.into());
+        self.headers
+            .as_mut()
+            .reveal_into()
+            .insert(key.into(), value.into());
         self
     }
 
@@ -266,10 +246,10 @@ impl HttpMcpServer {
     fn to_value(&self) -> serde_json::Value {
         let mut obj = serde_json::json!({
             "type": "http",
-            "url": self.url
+            "url": self.url.reveal()
         });
-        if !self.headers.is_empty() {
-            obj["headers"] = serde_json::json!(self.headers);
+        if !self.headers.reveal().is_empty() {
+            obj["headers"] = serde_json::json!(self.headers.reveal());
         }
         obj
     }
@@ -290,7 +270,7 @@ pub struct CliBuilder {
     strict_mcp_config: bool,
     /// Permission mode for tool execution.
     permission_mode: PermissionMode,
-    /// MCP tool name for permission prompts (used with delegate mode).
+    /// MCP tool name for permission prompts in print mode.
     permission_prompt_tool: Option<String>,
     /// Output format.
     output_format: OutputFormat,
@@ -299,11 +279,11 @@ pub struct CliBuilder {
     /// Whether to enable verbose output.
     verbose: bool,
     /// Initial prompt (for non-interactive mode).
-    prompt: Option<String>,
+    prompt: Option<Secret<String>>,
     /// System prompt (replaces default).
-    system_prompt: Option<String>,
+    system_prompt: Option<Secret<String>>,
     /// System prompt to append to default.
-    append_system_prompt: Option<String>,
+    append_system_prompt: Option<Secret<String>>,
     /// Model to use.
     model: Option<String>,
     /// Fallback model when primary is overloaded.
@@ -312,7 +292,7 @@ pub struct CliBuilder {
     max_turns: Option<u32>,
     /// Maximum budget in USD.
     max_budget_usd: Option<f64>,
-    /// Allowed tools (filter on top of available tools), comma-separated.
+    /// Permission rules for automatic approval, comma-separated.
     allowed_tools: Option<String>,
     /// Available built-in tools, comma-separated.
     tools: Option<String>,
@@ -335,8 +315,6 @@ impl CliBuilder {
     }
 
     /// Resumes a previous session by ID.
-    ///
-    /// Sessions are stored in `~/.claude/projects/<encoded-path>/<session-id>.jsonl`.
     #[cfg(feature = "uuid")]
     pub fn resume(mut self, session_id: impl Into<uuid::Uuid>) -> Self {
         self.resume = Some(session_id.into());
@@ -345,18 +323,13 @@ impl CliBuilder {
 
     /// Creates a builder configured for non-interactive use.
     ///
-    /// Pre-configured with:
-    /// - [`PermissionMode::DontAsk`] to avoid hanging on permission prompts
-    /// - [`print`](Self::print) mode enabled for non-interactive output
-    /// - [`OutputFormat::StreamJson`] for structured, parseable output
-    /// - [`verbose`](Self::verbose) enabled (required for `StreamJson`)
-    /// - [`strict_mcp_config`](Self::strict_mcp_config) to ignore external MCP servers
-    /// - [`max_turns`](Self::max_turns) set to 1 (single response, no agentic loops)
-    /// - [`no_session_persistence`](Self::no_session_persistence) to avoid writing session files
-    /// - All built-in tools disabled (caller must explicitly enable via [`tools`](Self::tools))
+    /// Requests a single turn with [`OutputFormat::StreamJson`] and no session
+    /// persistence. Disables built-in tools, requests strict MCP configuration
+    /// and denies permission prompts. Supply a [`prompt`](Self::prompt) or
+    /// write to stdin.
     ///
-    /// Suitable for CI pipelines, scripts, and automation. Caller must set
-    /// [`prompt`](Self::prompt) before building.
+    /// This is not a sandbox. Print mode skips the workspace trust dialog;
+    /// run only in trusted directories.
     pub fn headless() -> Self {
         Self {
             permission_mode: PermissionMode::DontAsk,
@@ -366,18 +339,14 @@ impl CliBuilder {
             strict_mcp_config: true,
             max_turns: Some(1),
             no_session_persistence: true,
-            tools: Some(String::new()), // Empty string → --tools "" disables all built-in tools
+            tools: Some(String::new()),
             ..Self::default()
         }
     }
 
     /// Sets the session ID for a new conversation.
     ///
-    /// Predetermines the session ID for new sessions. Useful for generating deterministic IDs
-    /// (e.g., `Uuid::new_v5` from a room/channel identifier). Fails if a session with this ID
-    /// already exists.
-    ///
-    /// Sessions are stored in `~/.claude/projects/<encoded-path>/<session-id>.jsonl`.
+    /// The CLI fails if a session with this ID already exists.
     #[cfg(feature = "uuid")]
     pub fn session_id(mut self, id: impl Into<uuid::Uuid>) -> Self {
         self.session_id = Some(id.into());
@@ -404,8 +373,8 @@ impl CliBuilder {
 
     /// Sets the MCP tool name for permission prompts.
     ///
-    /// Used with [`PermissionMode::Delegate`] to specify which MCP tool handles permission
-    /// decisions. The tool name follows MCP convention: `mcp__<server>__<tool>`.
+    /// In [`print`](Self::print) mode, routes prompts to `mcp__<server>__<tool>`.
+    /// [`PermissionMode::DontAsk`] denies requests without prompting.
     pub fn permission_prompt_tool(mut self, tool_name: impl Into<String>) -> Self {
         self.permission_prompt_tool = Some(tool_name.into());
         self
@@ -431,19 +400,19 @@ impl CliBuilder {
 
     /// Sets the initial prompt for non-interactive mode.
     pub fn prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.prompt = Some(prompt.into());
+        self.prompt = Some(Secret::new(prompt.into()));
         self
     }
 
     /// Sets the system prompt (replaces default).
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.system_prompt = Some(prompt.into());
+        self.system_prompt = Some(Secret::new(prompt.into()));
         self
     }
 
     /// Appends to the default system prompt.
     pub fn append_system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.append_system_prompt = Some(prompt.into());
+        self.append_system_prompt = Some(Secret::new(prompt.into()));
         self
     }
 
@@ -453,15 +422,13 @@ impl CliBuilder {
         self
     }
 
-    /// Sets the fallback model when primary is overloaded.
-    ///
-    /// Only works with [`print`](Self::print) mode.
+    /// Sets a fallback model if the primary is overloaded or unavailable.
     pub fn fallback_model(mut self, model: impl Into<String>) -> Self {
         self.fallback_model = Some(model.into());
         self
     }
 
-    /// Sets the maximum number of agentic turns.
+    /// Limits agentic turns in [`print`](Self::print) mode.
     pub fn max_turns(mut self, turns: u32) -> Self {
         self.max_turns = Some(turns);
         self
@@ -475,50 +442,29 @@ impl CliBuilder {
         self
     }
 
-    /// Sets allowed tools.
+    /// Sets tools to approve without prompting, e.g. `Some(["Bash(git *)"])`.
     ///
-    /// Filters which tools are permitted from the available set. Use `"Bash(git:*) Edit"` syntax
-    /// to allow specific patterns.
-    ///
-    /// - `Some([])` — no tools allowed
-    /// - `Some(["Read", "Bash(git:*)"])` — only specified tools allowed
-    /// - `None` — use default (all available tools allowed)
+    /// This does not restrict available tools. Use [`tools`](Self::tools) to
+    /// limit built-in tools.
     pub fn allowed_tools<I, T>(mut self, tools: Option<I>) -> Self
     where
         I: IntoIterator<Item = T>,
         T: AsRef<str>,
     {
-        self.allowed_tools = tools.map(|t| join_args(t));
+        self.allowed_tools = tools.map(join_args);
         self
     }
 
     /// Sets the available built-in tools.
     ///
-    /// - `Some([])` — disable all tools
-    /// - `Some(["Read", "Bash"])` — only specified tools available
-    /// - `None` — use default tool set
-    ///
-    /// Built-in tools include:
-    /// - `Bash` — run shell commands
-    /// - `Read` — read file contents
-    /// - `Write` — create/overwrite files
-    /// - `Edit` — edit existing files
-    /// - `Glob` — find files by pattern
-    /// - `Grep` — search file contents
-    /// - `Task` — spawn subagents
-    /// - `WebFetch` — fetch web content
-    /// - `WebSearch` — search the web
-    /// - `NotebookEdit` — edit Jupyter notebooks
-    /// - `AskUserQuestion` — prompt the user for input
-    ///
-    /// Different from [`allowed_tools`](Self::allowed_tools) which filters on top of available
-    /// tools.
+    /// An empty list disables built-in tools. `None` restores the CLI defaults.
+    /// This does not restrict MCP tools.
     pub fn tools<I, T>(mut self, tools: Option<I>) -> Self
     where
         I: IntoIterator<Item = T>,
         T: AsRef<str>,
     {
-        self.tools = tools.map(|t| join_args(t));
+        self.tools = tools.map(join_args);
         self
     }
 
@@ -559,8 +505,9 @@ impl CliBuilder {
 
     /// Builds the configured command.
     ///
-    /// Returns a [`Command`] with all arguments configured. The caller is responsible for setting
-    /// up stdio and spawning.
+    /// Prompts and MCP configuration, including credentials, appear in the
+    /// returned [`Command`]'s arguments. They may be visible in process listings
+    /// and debug output. Prefer stdin for sensitive prompts.
     pub fn build(&self) -> Command {
         let mut cmd = Command::new("claude");
 
@@ -609,11 +556,12 @@ impl CliBuilder {
         }
 
         if let Some(system_prompt) = &self.system_prompt {
-            cmd.arg("--system-prompt").arg(system_prompt);
+            cmd.arg("--system-prompt").arg(system_prompt.reveal());
         }
 
         if let Some(append_system_prompt) = &self.append_system_prompt {
-            cmd.arg("--append-system-prompt").arg(append_system_prompt);
+            cmd.arg("--append-system-prompt")
+                .arg(append_system_prompt.reveal());
         }
 
         if let Some(model) = &self.model {
@@ -656,9 +604,9 @@ impl CliBuilder {
             cmd.arg("--no-session-persistence");
         }
 
-        // Prompt is a positional argument, must come last
+        // Separate the prompt from options and variadic tool arguments.
         if let Some(prompt) = &self.prompt {
-            cmd.arg(prompt);
+            cmd.arg("--").arg(prompt.reveal());
         }
 
         if let Some(dir) = &self.current_dir {
@@ -669,115 +617,145 @@ impl CliBuilder {
     }
 }
 
+/// Command-line and credential handling tests.
 #[cfg(test)]
 mod tests {
-    use super::{CliBuilder, InputFormat, OutputFormat, PermissionMode, StdioMcpServer};
+    use std::process::Command;
 
-    #[test]
-    fn minimal_command_has_no_args() {
-        let cmd = CliBuilder::new().build();
-        let args: Vec<_> = cmd.get_args().collect();
-        assert!(args.is_empty());
+    use serde_json::json;
+
+    use super::{
+        CliBuilder, HttpMcpServer, InputFormat, PermissionMode, StdioMcpServer,
+        protocol::{OutputMessage, parse_output},
+    };
+
+    /// Collects the UTF-8 arguments of a test command.
+    fn args(cmd: &Command) -> Vec<&str> {
+        cmd.get_args()
+            .map(|s| s.to_str().expect("UTF-8 argument"))
+            .collect()
     }
 
+    /// Leaves the CLI defaults unchanged unless configured.
+    #[test]
+    fn minimal_command_has_no_args() {
+        assert_eq!(CliBuilder::new().build().get_args().len(), 0);
+    }
+
+    /// Checks the arguments that constrain a headless run.
     #[test]
     fn headless_preset() {
         let cmd = CliBuilder::headless().build();
-        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
-        assert!(args.contains(&"--permission-mode"));
-        assert!(args.contains(&"dontAsk"));
-        assert!(args.contains(&"-p"));
-        assert!(args.contains(&"--output-format"));
-        assert!(args.contains(&"stream-json"));
-        assert!(args.contains(&"--verbose"));
-        assert!(args.contains(&"--strict-mcp-config"));
-        assert!(args.contains(&"--max-turns"));
-        assert!(args.contains(&"1"));
-        assert!(args.contains(&"--no-session-persistence"));
-        // --tools "" disables all built-in tools
-        assert!(args.contains(&"--tools"));
-        assert!(args.contains(&""));
+        let args = args(&cmd);
+        for flag in [
+            "-p",
+            "--verbose",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+        ] {
+            assert!(args.contains(&flag), "missing {flag}");
+        }
+        for pair in [
+            ["--permission-mode", "dontAsk"],
+            ["--output-format", "stream-json"],
+            ["--max-turns", "1"],
+            ["--tools", ""],
+        ] {
+            assert!(args.windows(2).any(|args| args == pair), "missing {pair:?}");
+        }
     }
 
+    /// Routes permission prompts to an MCP tool without a special mode.
     #[test]
-    fn interactive_session_command() {
-        let cmd = CliBuilder::new()
-            .verbose(true)
+    fn streaming_session_with_permission_prompts() {
+        let cmd = CliBuilder::headless()
             .input_format(InputFormat::StreamJson)
-            .output_format(OutputFormat::StreamJson)
-            .permission_mode(PermissionMode::DontAsk)
+            .permission_mode(PermissionMode::Manual)
+            .permission_prompt_tool("mcp__policy__approve")
+            .include_partial_messages(true)
             .build();
 
-        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
-        assert!(args.contains(&"--verbose"));
-        assert!(args.contains(&"--input-format"));
-        assert!(args.contains(&"stream-json"));
-        assert!(args.contains(&"--permission-mode"));
-        assert!(args.contains(&"dontAsk"));
+        let args = args(&cmd);
+        assert!(args.contains(&"--include-partial-messages"));
+        for pair in [
+            ["--input-format", "stream-json"],
+            ["--permission-mode", "manual"],
+            ["--permission-prompt-tool", "mcp__policy__approve"],
+        ] {
+            assert!(args.windows(2).any(|args| args == pair), "missing {pair:?}");
+        }
     }
 
-    #[test]
+    /// Passes a caller-supplied session ID to the CLI.
     #[cfg(feature = "uuid")]
-    fn session_id_requires_uuid() {
-        let session_id =
-            uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("valid uuid");
-        let cmd = CliBuilder::new().session_id(session_id).build();
-
-        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
-        assert!(args.contains(&"--session-id"));
-        assert!(args.contains(&"550e8400-e29b-41d4-a716-446655440000"));
-    }
-
     #[test]
-    fn one_shot_command() {
+    fn session_id_argument() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
         let cmd = CliBuilder::new()
-            .prompt("Hello, world!")
-            .print(true)
-            .output_format(OutputFormat::StreamJson)
-            .max_turns(5)
-            .allowed_tools(Some(["Read"]))
+            .session_id(uuid::Uuid::parse_str(id).expect("valid UUID"))
             .build();
-
-        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
-        assert!(args.contains(&"-p"));
-        assert!(args.contains(&"Hello, world!")); // positional, at end
-        assert!(args.contains(&"--max-turns"));
-        assert!(args.contains(&"5"));
-        assert!(args.contains(&"--allowedTools"));
-        assert!(args.contains(&"Read"));
-        // Prompt should be last argument
-        assert_eq!(args.last(), Some(&"Hello, world!"));
+        assert_eq!(args(&cmd), ["--session-id", id]);
     }
 
+    /// Keeps option-like prompts separate from variadic arguments.
     #[test]
-    fn mcp_server_config() {
+    fn prompt_is_never_an_option() {
         let cmd = CliBuilder::new()
+            .prompt("--dangerously-skip-permissions")
+            .allowed_tools(Some(["Read", "Bash(git *)"]))
+            .build();
+        assert_eq!(
+            args(&cmd),
+            [
+                "--allowedTools",
+                "Read,Bash(git *)",
+                "--",
+                "--dangerously-skip-permissions"
+            ]
+        );
+    }
+
+    /// Sends MCP credentials to the CLI without exposing them in builder dumps.
+    #[test]
+    fn credentials_and_prompts_are_redacted() {
+        let builder = CliBuilder::new()
             .mcp_server(
-                StdioMcpServer::new("myserver", "mycmd")
-                    .arg("--flag")
-                    .env("KEY", "value"),
+                StdioMcpServer::new("local", "server")
+                    .arg("secret-arg")
+                    .env("KEY", "secret-key"),
             )
-            .strict_mcp_config(true)
-            .build();
+            .mcp_server(
+                HttpMcpServer::new("remote", "https://example.org/secret-path")
+                    .header("Authorization", "Bearer secret-token"),
+            )
+            .prompt("secret-prompt")
+            .system_prompt("secret-system")
+            .append_system_prompt("secret-append");
+        assert!(!format!("{builder:?}").contains("secret"));
 
-        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
-        assert!(args.contains(&"--mcp-config"));
-        assert!(args.contains(&"--strict-mcp-config"));
-
-        let config_idx = args
-            .iter()
-            .position(|&a| a == "--mcp-config")
-            .expect("--mcp-config should be present");
-        let config = args[config_idx + 1];
-        assert!(config.contains("myserver"));
-        assert!(config.contains("mycmd"));
+        let cmd = builder.build();
+        let configs: Vec<serde_json::Value> = args(&cmd)
+            .windows(2)
+            .filter(|pair| pair[0] == "--mcp-config")
+            .map(|pair| serde_json::from_str(pair[1]).expect("valid MCP config"))
+            .collect();
+        assert_eq!(
+            configs,
+            [
+                json!({"mcpServers": {"local": {
+                    "command": "server", "args": ["secret-arg"], "env": {"KEY": "secret-key"}
+                }}}),
+                json!({"mcpServers": {"remote": {
+                    "type": "http", "url": "https://example.org/secret-path",
+                    "headers": {"Authorization": "Bearer secret-token"}
+                }}}),
+            ]
+        );
     }
 
-    /// Integration test that actually runs `claude` CLI.
-    ///
-    /// Run with: `cargo test --features uuid -- --ignored`
+    /// Checks a complete headless run against the installed CLI.
     #[test]
-    #[ignore]
+    #[ignore = "requires an authenticated CLI and makes a billable request"]
     fn integration_headless_run() {
         let output = CliBuilder::headless()
             .prompt("Reply with exactly: PONG")
@@ -785,25 +763,10 @@ mod tests {
             .output()
             .expect("failed to execute claude");
 
-        assert!(output.status.success(), "claude exited with error");
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-
-        // Parse the last line as JSON (the result message)
-        let last_line = stdout.lines().last().expect("no output from claude");
-        let result: serde_json::Value =
-            serde_json::from_str(last_line).expect("failed to parse result JSON");
-
-        assert_eq!(result["type"], "result");
-        assert_eq!(result["subtype"], "success");
-        assert!(
-            result["result"]
-                .as_str()
-                .unwrap_or("")
-                .to_uppercase()
-                .contains("PONG"),
-            "expected PONG in result, got: {}",
-            result["result"]
-        );
+        let messages = parse_output(&output).expect("successful run");
+        assert!(messages.iter().any(|message| matches!(
+            message, OutputMessage::Result(result)
+                if result.result.as_deref().is_some_and(|text| text.contains("PONG"))
+        )));
     }
 }

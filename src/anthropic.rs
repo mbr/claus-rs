@@ -1,83 +1,97 @@
-//! Anthropic API related types.
+//! Wire types for the [Messages API].
 //!
-//! This module contains types that match the implemented Anthropic API.
+//! [Messages API]: https://platform.claude.com/docs/en/api/messages/create
 
-use std::{fmt, fmt::Display};
+use std::fmt::{self, Display};
 
+use imbl::Vector;
 use schemars::{JsonSchema, schema_for};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, Error as _, MapAccess, Visitor},
+};
+use serde_json::{Map, Value};
 
-/// API version that is compatible with this module.
+/// Version sent in the `anthropic-version` header.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// Default API endpoint host to use.
+/// Default host for API requests.
 pub const DEFAULT_ENDPOINT_HOST: &str = "api.anthropic.com";
 
-/// Default model to use for requests.
-pub const DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
+/// Model used when a request does not specify one.
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 
-/// The body of a request to the messages endpoint.
-///
-/// This type can be used to construct a [`crate::http_request::HttpRequest`] for the `messages`
-/// endpoint. Usually it is better to use [`crate::MessagesRequestBuilder`] instead.
+/// Request body built by [`crate::MessagesRequestBuilder`].
 #[derive(Debug, Serialize)]
 pub struct MessagesBody<'a> {
-    /// The model to use for the request.
+    /// Model ID.
     pub model: &'a str,
-    /// The maximum number of tokens for the response.
+    /// Maximum number of tokens to generate.
     pub max_tokens: u32,
-    /// The system prompt for the conversation.
+    /// Instructions for the conversation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<&'a str>,
-    /// The messages to include in the request.
-    ///
-    /// Uses [`im::Vector`] for efficient sharing and cloning of conversation history.
-    pub messages: &'a im::Vector<Message>,
-    /// Tools available for the model to use.
+    /// Conversation history, oldest message first.
+    pub messages: &'a Vector<Message>,
+    /// Tools available to the model.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<&'a im::Vector<Tool>>,
+    pub tools: Option<&'a Vector<Tool>>,
     /// Whether to stream the response.
     #[serde(skip_serializing_if = "is_false")]
     pub stream: bool,
 }
 
-/// Helper function to check if a boolean is false, used with `serde(skip_serializing_if)`.
+/// Omits the streaming flag for ordinary requests.
 fn is_false(value: &bool) -> bool {
     !value
 }
 
-/// A role in a conversation.
-///
-/// The current API specification only supports `user` and `assistant` roles.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Identifies the author of a message.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// Message from the user.
+    /// Input from the user or a tool.
     User,
-    /// Message from the model.
+    /// Output from the model.
     Assistant,
 }
 
-/// A message in a conversation.
-///
-/// Iterating over a message will yield its `content`.
+/// A conversation turn. Iteration yields its content blocks in order.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
-    /// The role of the message.
+    /// Author of the message.
     pub role: Role,
-    /// The contents of the message.
-    ///
-    /// Messages are allowed to be multipart and can contain mixed inputs.
+    /// Ordered blocks, with string input normalized to a single text block.
+    #[serde(deserialize_with = "deserialize_content")]
     pub content: Vec<Content>,
 }
 
+/// Accepts the Messages API's string shorthand as well as an array of blocks.
+fn deserialize_content<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Content>, D::Error> {
+    /// Both input forms normalize to an ordered sequence of blocks.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        /// Shorthand for a single text block.
+        Text(String),
+        /// A multipart message.
+        Blocks(Vec<Content>),
+    }
+
+    Ok(match Input::deserialize(deserializer)? {
+        Input::Text(text) => vec![Content::from_text(text)],
+        Input::Blocks(blocks) => blocks,
+    })
+}
+
 impl Message {
-    /// Convenience function to construct a message containing a single piece of text.
+    /// Creates a message with a single text block.
     pub fn from_text<S: Into<String>>(role: Role, text: S) -> Self {
         Self {
             role,
-            content: vec![Content::from_text(text.into())],
+            content: vec![Content::from_text(text)],
         }
     }
 }
@@ -100,150 +114,124 @@ impl<'a> IntoIterator for &'a Message {
     }
 }
 
-/// A tool that can be used by the model.
-///
-/// Tools allow the model to perform actions beyond text generation, such as calling functions
-/// or retrieving external data.
-///
-/// # Example
+/// A client-side tool available to the model.
 ///
 /// ```
 /// use claus::anthropic::Tool;
 /// use schemars::JsonSchema;
-/// use serde_json;
 ///
 /// #[derive(JsonSchema)]
-/// struct GetStockPriceInput {
-///     /// The stock ticker symbol, e.g. AAPL for Apple Inc.
+/// struct StockPrice {
+///     /// Stock ticker symbol, e.g. AAPL.
 ///     ticker: String,
 /// }
 ///
-/// let tool = Tool::new::<GetStockPriceInput, _, _>(
-///     "get_stock_price",
-///     "Get the current stock price for a given ticker symbol.",
-/// );
-///# let serialized = serde_json::to_value(&tool).expect("Should serialize");
-///#
-///# assert_eq!(serialized["name"], "get_stock_price");
-///# assert_eq!(serialized["description"], "Get the current stock price for a given ticker symbol.");
-///# assert_eq!(serialized["input_schema"]["type"], "object");
-///# assert_eq!(serialized["input_schema"]["properties"]["ticker"]["type"], "string");
-///# assert_eq!(serialized["input_schema"]["required"][0], "ticker");
+/// let tool = Tool::new::<StockPrice, _, _>("price", "Look up a stock price.");
+/// assert_eq!(tool.input_schema["properties"]["ticker"]["type"], "string");
 /// ```
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Tool {
-    /// The name of the tool.
-    ///
-    /// Must be a valid identifier that can be referenced by the model.
+    /// Name used to invoke the tool.
     pub name: String,
-    /// A description of what the tool does.
-    ///
-    /// This helps the model understand when and how to use the tool.
+    /// Instructions for when and how to use the tool.
     pub description: String,
-    /// JSON schema defining the tool's input parameters.
-    ///
-    /// This schema describes the structure and types of the parameters
-    /// that the tool expects to receive.
+    /// JSON Schema for the tool's input object.
     pub input_schema: Value,
 }
 
 impl Tool {
-    /// Creates a new tool with the given name and description.
-    ///
-    /// The input schema is automatically generated from the type parameter T.
+    /// Creates a tool with an input schema derived from `T`.
     pub fn new<T, N, D>(name: N, description: D) -> Self
     where
         T: JsonSchema,
         N: Into<String>,
         D: Into<String>,
     {
-        let schema = schema_for!(T);
-        let input_schema =
-            serde_json::to_value(schema).expect("Schema serialization should not fail");
-
         Self {
             name: name.into(),
             description: description.into(),
-            input_schema,
+            input_schema: schema_for!(T).to_value(),
         }
     }
 }
 
-/// A tool use request from the model.
-///
-/// Represents the model invoking a tool with specific input parameters.
+/// A request to invoke a client-side tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ToolUse {
-    /// Unique identifier for this tool use.
+    /// Identifier to return with the result.
     pub id: String,
-    /// The name of the tool being invoked.
+    /// Tool to invoke.
     pub name: String,
-    /// The input parameters for the tool.
+    /// Arguments supplied by the model.
     pub input: Value,
+    /// Additional fields to replay, including the tool's caller.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Display for ToolUse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}({}) with {:?}", self.name, self.id, self.input)
+        write!(f, "{}({}) with {}", self.name, self.id, self.input)
     }
 }
 
-/// A tool result response to a tool use.
-///
-/// Represents the result of executing a tool that was requested by the model.
+/// The result of executing a client-side tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ToolResult {
-    /// The ID of the tool use this result corresponds to.
+    /// Identifier of the corresponding [`ToolUse`].
     pub tool_use_id: String,
-    /// The result content.
+    /// Output to return to the model.
     pub content: ToolResultContent,
-    /// Whether this result represents an error.
+    /// Whether the tool failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
+    /// Additional fields to replay with the result.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-/// Content that can be included in a tool result.
+/// Output of a tool invocation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ToolResultContent {
-    /// Potentially multiple pieces of content.
+    /// An ordered sequence of blocks.
     Content(Vec<Content>),
-    /// A single string of content.
+    /// Plain text output.
     String(String),
 }
 
 impl Display for ToolResultContent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ToolResultContent::Content(contents) => {
+            Self::Content(contents) => {
                 for (idx, content) in contents.iter().enumerate() {
                     if idx > 0 {
-                        write!(f, " ")?;
+                        f.write_str(" ")?;
                     }
                     content.fmt(f)?;
                 }
                 Ok(())
             }
-            ToolResultContent::String(string) => f.write_str(string),
+            Self::String(string) => f.write_str(string),
         }
     }
 }
 
 impl From<String> for ToolResultContent {
     fn from(s: String) -> Self {
-        ToolResultContent::String(s)
+        Self::String(s)
     }
 }
 
 impl From<&str> for ToolResultContent {
     fn from(s: &str) -> Self {
-        ToolResultContent::String(s.to_string())
+        Self::String(s.to_owned())
     }
 }
 
 impl From<Vec<Content>> for ToolResultContent {
     fn from(content: Vec<Content>) -> Self {
-        ToolResultContent::Content(content)
+        Self::Content(content)
     }
 }
 
@@ -254,19 +242,19 @@ impl ToolResult {
             tool_use_id,
             content: content.into(),
             is_error: None,
+            extra: Map::new(),
         }
     }
 
-    /// Creates an error tool result.
+    /// Creates a result describing why the tool failed.
     pub fn error<T: Into<ToolResultContent>>(tool_use_id: String, error_content: T) -> Self {
         Self {
-            tool_use_id,
-            content: error_content.into(),
             is_error: Some(true),
+            ..Self::success(tool_use_id, error_content)
         }
     }
 
-    /// Creates an error tool result for an unknown tool.
+    /// Reports an invocation of an unknown tool.
     pub fn unknown_tool<S: AsRef<str>>(tool_use_id: String, tool_name: S) -> Self {
         Self::error(tool_use_id, format!("Unknown tool: {}", tool_name.as_ref()))
     }
@@ -286,164 +274,325 @@ impl Display for ToolResult {
     }
 }
 
-/// Individual result from a web search.
-///
-/// When Claude uses the web search tool, Anthropic's servers perform a search and return
-/// matching results. Each result contains metadata about a webpage that Claude can use to
-/// answer questions requiring current information.
-///
-/// The `encrypted_content` field is opaque to client applications; applications typically use
-/// only `title` and `url` for displaying citations to users.
+/// A page returned by the server's web search tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename = "web_search_result")]
 pub struct WebSearchResult {
-    /// Title of the webpage.
+    /// Page title.
     pub title: String,
-    /// URL of the webpage.
-    ///
-    /// Applications should display this as a citation link when showing search results.
+    /// URL to display as a citation.
     pub url: String,
-    /// Encrypted page content for Claude's internal processing.
-    ///
-    /// Opaque to client applications.
+    /// Opaque page content to pass back to the API.
     pub encrypted_content: String,
-    /// How recently the page was published or updated, if available.
+    /// Time since the page was published or updated.
     pub page_age: Option<String>,
 }
 
-/// Content pieces that make up a message.
+/// Web search can fail independently of the enclosing message.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type")]
+pub enum WebSearchToolResultContent {
+    /// The server could not complete the search.
+    #[serde(rename = "web_search_tool_result_error")]
+    Error {
+        /// Machine-readable cause of the failure.
+        error_code: String,
+    },
+    /// Pages ordered by relevance.
+    #[serde(untagged)]
+    Results(Vec<WebSearchResult>),
+}
+
+/// A tagged object whose payload is decoded only after identifying its type.
+///
+/// An untagged fallback would also accept malformed *known* variants. Dispatch
+/// on the tag instead so errors in those payloads reach the caller.
+pub(crate) struct Tagged {
+    /// Wire discriminator.
+    kind: String,
+    /// Payload without the discriminator.
+    fields: Map<String, Value>,
+}
+
+/// Rejects ambiguous fields (such as two tool names) before buffering a map.
+struct TaggedVisitor;
+
+impl<'de> Visitor<'de> for TaggedVisitor {
+    type Value = Tagged;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object with a string `type` field")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Tagged, A::Error> {
+        let mut fields = Map::new();
+        while let Some((name, value)) = map.next_entry()? {
+            if fields.insert(name, value).is_some() {
+                return Err(A::Error::custom("duplicate field in tagged object"));
+            }
+        }
+        let Some(Value::String(kind)) = fields.remove("type") else {
+            return Err(A::Error::custom("expected a string `type` field"));
+        };
+        Ok(Tagged { kind, fields })
+    }
+}
+
+impl<'de> Deserialize<'de> for Tagged {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(TaggedVisitor)
+    }
+}
+
+impl Tagged {
+    /// Extracts a required field, leaving any extensions intact.
+    fn take<T: DeserializeOwned>(&mut self, key: &'static str) -> Result<T, serde_json::Error> {
+        let value = self
+            .fields
+            .remove(key)
+            .ok_or_else(|| serde_json::Error::missing_field(key))?;
+        serde_json::from_value(value)
+    }
+
+    /// Restores the original object for an unrecognized type.
+    pub(crate) fn into_value(mut self) -> Value {
+        self.fields
+            .insert("type".to_owned(), Value::String(self.kind));
+        Value::Object(self.fields)
+    }
+}
+
+/// A message block. Preserve block order and opaque data when replaying turns.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(try_from = "Tagged", tag = "type", rename_all = "snake_case")]
 pub enum Content {
-    /// Text content.
+    /// Text generated by the model or supplied by the user.
     Text {
-        /// The text content.
+        /// Text of the block.
         text: String,
+        /// Additional fields, including citations.
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
-    /// Image content.
-    ///
-    /// TODO: At the moment, images are not supported.
-    Image,
-    /// Tool use content.
+    /// An image supplied to the model.
+    Image {
+        /// Image data or reference. Legacy histories stored only a placeholder.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<Map<String, Value>>,
+        /// Additional fields, including image transformations.
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    /// Thinking to replay unchanged in subsequent turns.
+    Thinking {
+        /// Thinking text, possibly empty.
+        thinking: String,
+        /// Opaque signature, which may arrive separately during streaming.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+        /// Additional fields to replay with the signature.
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    /// Encrypted thinking to replay unchanged.
+    RedactedThinking {
+        /// Opaque payload.
+        data: String,
+        /// Additional fields to replay with the payload.
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    /// A request for the client to run a tool.
     ToolUse(ToolUse),
-    /// Tool result content.
+    /// The client's response to a tool request.
     ToolResult(ToolResult),
-    /// Server-side tool invocation.
-    ///
-    /// Unlike [`Content::ToolUse`] which the client must execute, server tool uses are handled
-    /// by Anthropic's infrastructure. The client receives this block to observe that a server
-    /// tool was called, but no action is required—the result appears as a subsequent content
-    /// block in the same response.
-    ///
-    /// See <https://docs.anthropic.com/en/docs/build-with-claude/tool-use/web-search-tool>.
+    /// A tool invocation handled by the server rather than the client.
     ServerToolUse {
-        /// Unique identifier linking this invocation to its result block.
+        /// Identifier linking this invocation to its result.
         id: String,
-        /// Name of the server tool (e.g., `"web_search"`).
+        /// Tool invoked by the server.
         name: String,
-        /// Parameters passed to the tool.
+        /// Arguments passed to the tool.
         input: Value,
+        /// Additional fields, including the tool's caller.
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
-    /// Result from a server-side web search.
-    ///
-    /// Appears after the corresponding [`Content::ServerToolUse`] block and contains the
-    /// webpages Claude found relevant to the query. Applications should display source URLs
-    /// as citations.
+    /// Outcome of a server-side web search.
     WebSearchToolResult {
-        /// ID of the [`Content::ServerToolUse`] this result corresponds to.
+        /// Identifier of the corresponding [`Content::ServerToolUse`].
         tool_use_id: String,
-        /// Search results, ordered by relevance.
-        content: Vec<WebSearchResult>,
+        /// Search results or a tool error.
+        content: WebSearchToolResultContent,
+        /// Additional fields to replay with the result.
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
-    /// Catch-all for unrecognized content types.
-    ///
-    /// Ensures deserialization doesn't fail for unknown types added in future API versions,
-    /// allowing applications to gracefully skip content they don't understand.
-    #[serde(other)]
-    Unknown,
+    /// Unrecognized block, including its original `type`.
+    #[serde(untagged)]
+    Unknown(Value),
+}
+
+impl TryFrom<Tagged> for Content {
+    type Error = serde_json::Error;
+
+    fn try_from(mut block: Tagged) -> Result<Self, Self::Error> {
+        Ok(match block.kind.as_str() {
+            "text" => Self::Text {
+                text: block.take("text")?,
+                extra: block.fields,
+            },
+            "image" => Self::Image {
+                source: block
+                    .fields
+                    .remove("source")
+                    .map(serde_json::from_value)
+                    .transpose()?,
+                extra: block.fields,
+            },
+            "thinking" => Self::Thinking {
+                thinking: block.take("thinking")?,
+                signature: block
+                    .fields
+                    .remove("signature")
+                    .map(serde_json::from_value)
+                    .transpose()?,
+                extra: block.fields,
+            },
+            "redacted_thinking" => Self::RedactedThinking {
+                data: block.take("data")?,
+                extra: block.fields,
+            },
+            "tool_use" => Self::ToolUse(serde_json::from_value(Value::Object(block.fields))?),
+            "tool_result" => Self::ToolResult(serde_json::from_value(Value::Object(block.fields))?),
+            "server_tool_use" => Self::ServerToolUse {
+                id: block.take("id")?,
+                name: block.take("name")?,
+                input: block.take("input")?,
+                extra: block.fields,
+            },
+            "web_search_tool_result" => Self::WebSearchToolResult {
+                tool_use_id: block.take("tool_use_id")?,
+                content: block.take("content")?,
+                extra: block.fields,
+            },
+            _ => Self::Unknown(block.into_value()),
+        })
+    }
 }
 
 impl Display for Content {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Content::Text { text } => f.write_str(text),
-            Content::Image => f.write_str("<image>"),
-            Content::ToolUse(tool_use) => tool_use.fmt(f),
-            Content::ToolResult(tool_result) => tool_result.fmt(f),
-            Content::ServerToolUse { id, name, .. } => write!(f, "<server_tool_use:{name}({id})>"),
-            Content::WebSearchToolResult { tool_use_id, .. } => {
+            Self::Text { text, .. } => f.write_str(text),
+            Self::Image { .. } => f.write_str("<image>"),
+            Self::Thinking { .. } => f.write_str("<thinking>"),
+            Self::RedactedThinking { .. } => f.write_str("<redacted_thinking>"),
+            Self::ToolUse(tool_use) => tool_use.fmt(f),
+            Self::ToolResult(tool_result) => tool_result.fmt(f),
+            Self::ServerToolUse { id, name, .. } => write!(f, "<server_tool_use:{name}({id})>"),
+            Self::WebSearchToolResult { tool_use_id, .. } => {
                 write!(f, "<web_search_result:{tool_use_id}>")
             }
-            Content::Unknown => f.write_str("<unknown>"),
+            Self::Unknown(_) => f.write_str("<unknown>"),
         }
     }
 }
 
 impl Content {
-    /// Convenience function to construct a text content piece.
+    /// Creates a plain text block.
     pub fn from_text<S: Into<String>>(text: S) -> Self {
-        Content::Text { text: text.into() }
+        Self::Text {
+            text: text.into(),
+            extra: Map::new(),
+        }
     }
 
-    /// Returns the text content of the content piece, if it is a text piece.
+    /// Borrows the text of a [`Content::Text`] block.
     pub fn as_text(&self) -> Option<&str> {
         match self {
-            Content::Text { text } => Some(text.as_str()),
+            Self::Text { text, .. } => Some(text),
             _ => None,
         }
     }
 }
 
-/// Anthropic API error.
-///
-/// Errors defined in the Anthropic API specification, do not include parsing or transport errors.
-#[derive(Clone, Debug, thiserror::Error, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ApiError {
-    /// HTTP 400, invalid request
-    #[error("Invalid request")]
-    InvalidRequestError,
-    /// HTTP 401, authentication error
-    #[error("Authentication error")]
-    AuthenticationError,
-    /// HTTP 403, your API key does not have permission to use the specified resource
-    #[error("Permission error")]
-    PermissionError,
-    /// HTTP 404, the requested resource was not found
-    #[error("Not found")]
-    NotFoundError,
-    /// HTTP 413, request exceeds the maximum allowed number of bytes
-    #[error("Request too large")]
-    RequestTooLarge,
-    /// HTTP 429, your account has hit a rate limit
-    #[error("Rate limit exceeded")]
-    RateLimitError,
-    /// HTTP 500, an unexpected error has occurred internal to Anthropic's systems
-    #[error("API error")]
-    #[allow(clippy::enum_variant_names)]
-    ApiError,
-    /// HTTP 529, Anthropic's API is temporarily overloaded
-    #[error("API overloaded")]
-    OverloadedError,
+/// An [API error](https://platform.claude.com/docs/en/api/errors).
+#[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
+#[error("{kind}: {message}")]
+pub struct ApiError {
+    /// Server-defined error category.
+    #[serde(rename = "type")]
+    pub kind: ApiErrorKind,
+    /// Explanation supplied by the server.
+    pub message: String,
+    /// Additional information, such as a more specific `error_code`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
-/// A response from the Anthropic API.
-///
-/// This is the catch-all type for all valid responses from the API.
+/// Classifies an [`ApiError`] without relying on its human-readable message.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiErrorKind {
+    /// The request was invalid.
+    #[error("invalid request")]
+    InvalidRequestError,
+    /// Authentication failed.
+    #[error("authentication error")]
+    AuthenticationError,
+    /// There was a billing or payment problem.
+    #[error("billing error")]
+    BillingError,
+    /// The caller lacks permission for this resource.
+    #[error("permission denied")]
+    PermissionError,
+    /// The requested resource does not exist.
+    #[error("not found")]
+    NotFoundError,
+    /// The request conflicts with the resource's current state.
+    #[error("conflict")]
+    ConflictError,
+    /// The request exceeded the size limit.
+    #[error("request too large")]
+    RequestTooLarge,
+    /// The caller reached a rate or spending limit.
+    #[error("rate limit exceeded")]
+    RateLimitError,
+    /// The server encountered an internal error.
+    #[error("API error")]
+    ApiError,
+    /// The server timed out while processing the request.
+    #[error("request timed out")]
+    TimeoutError,
+    /// The server is temporarily overloaded.
+    #[error("API overloaded")]
+    OverloadedError,
+    /// Unrecognized error type, retained verbatim.
+    #[error("{0}")]
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+/// Top-level response to a non-streaming request.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiResponse {
     /// A response to a messages request.
     Message(MessagesResponse),
-    /// An error response from the API.
-    Error { error: ApiError },
+    /// The API rejected or failed to process the request.
+    Error {
+        /// Details supplied by the server.
+        error: ApiError,
+    },
 }
 
 impl ApiResponse {
-    /// Returns a string describing the type of the response.
+    /// Returns the response's wire discriminator.
     pub fn kind(&self) -> &'static str {
         match self {
-            ApiResponse::Message(_) => "message",
-            ApiResponse::Error { .. } => "error",
+            Self::Message(_) => "message",
+            Self::Error { .. } => "error",
         }
     }
 }
@@ -451,164 +600,133 @@ impl ApiResponse {
 impl TryFrom<ApiResponse> for MessagesResponse {
     type Error = ();
 
-    fn try_from(helper: ApiResponse) -> Result<Self, Self::Error> {
-        match helper {
+    fn try_from(response: ApiResponse) -> Result<Self, Self::Error> {
+        match response {
             ApiResponse::Message(response) => Ok(response),
-            ApiResponse::Error { error: _ } => Err(()),
+            ApiResponse::Error { .. } => Err(()),
         }
     }
 }
 
-/// The reason that the model stopped generating.
-///
-/// See [the Anthropic API documentation](https://docs.anthropic.com/en/api/handling-stop-reasons)
-/// for more information.
-#[derive(Copy, Clone, Debug, Eq, Deserialize, PartialEq, Serialize)]
+/// Why the model stopped generating a response.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model reached a natural stopping point.
     EndTurn,
-    /// We exceeded the requested `max_tokens` or the model's maximum.
+    /// The response reached its output token limit.
     MaxTokens,
-    /// One of the provided custom `stop_sequences` was generated.
+    /// The model generated a custom stop sequence.
     StopSequence,
     /// The model invoked one or more tools.
     ToolUse,
-    /// The model paused its turn.
+    /// The server paused a long-running turn.
     PauseTurn,
-    /// The model refused to provide a response.
+    /// The model declined to respond.
     Refusal,
+    /// The response filled the model's context window.
+    ModelContextWindowExceeded,
+    /// The server ended a resumable request at its time limit.
+    ServerTimeout,
+    /// Output failed validation. Discard it and do not execute tool calls.
+    SchemaEnforcementFailed,
+    /// Unrecognized stop reason, retained verbatim.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
-/// The response to a messages request.
+/// A completed response to a messages request.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct MessagesResponse {
-    /// The ID of the response.
+    /// Identifier of the response.
     pub id: String,
-    /// The model used to generate the response.
+    /// Model that generated the response.
     pub model: String,
-    /// The reason the response was stopped.
+    /// Reason generation ended.
     pub stop_reason: StopReason,
-    /// The sequence that caused the response to be stopped.
-    ///
-    /// This will only be set if a custom stop sequence was provided, and it was hit.
+    /// Custom stop sequence matched by the model, if any.
     pub stop_sequence: Option<String>,
-    /// The usage statistics for the request.
+    /// Additional information about the stop, such as a refusal category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_details: Option<Value>,
+    /// Tokens consumed by the request.
     pub usage: Usage,
-    // TODO: missing `container`
+    /// Assistant turn to append to the conversation.
     #[serde(flatten)]
     pub message: Message,
 }
 
-/// Token usage statistics for a request.
-///
-/// Tracks how many tokens were consumed for input and output, including prompt caching metrics
-/// when caching is enabled. Prompt caching allows the API to reuse previously processed prompt
-/// prefixes, reducing both latency and costs for repeated prompts.
-///
-/// See <https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching> for details.
+/// Token counts for a request, with unavailable cache counts treated as zero.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Usage {
-    /// Tokens sent to the model that were not served from cache.
+    /// Input tokens not served from cache or written to it.
     pub input_tokens: u32,
-    /// Tokens generated by the model in its response.
+    /// Tokens generated by the model.
     pub output_tokens: u32,
-    /// Tokens written to the prompt cache during this request.
-    ///
-    /// When you mark content with `cache_control: {"type": "ephemeral"}` and the cache doesn't
-    /// already contain it, the API caches the processed representation for subsequent requests.
-    /// Cache writes incur a premium over standard input tokens. Zero if caching is not used or
-    /// the cache already contained the content.
-    #[serde(default)]
+    /// Tokens written to the prompt cache.
+    #[serde(default, deserialize_with = "cache_tokens")]
     pub cache_creation_input_tokens: u32,
-    /// Tokens read from the prompt cache during this request.
-    ///
-    /// When a request's prompt prefix matches cached content, these tokens are served from cache
-    /// instead of being reprocessed. Cache reads are cheaper than standard input tokens and also
-    /// reduce latency. Zero if caching is not used or there was a cache miss.
-    #[serde(default)]
+    /// Tokens read from the prompt cache.
+    #[serde(default, deserialize_with = "cache_tokens")]
     pub cache_read_input_tokens: u32,
 }
 
-/// Usage statistics for server-side tools.
-///
-/// Server-side tools (like web search) run on Anthropic's infrastructure. This struct tracks
-/// how many times each server tool was invoked during a request, which affects billing since
-/// server tools have per-use pricing in addition to token costs.
-///
-/// See <https://docs.anthropic.com/en/docs/build-with-claude/tool-use/web-search-tool> for
-/// details.
+/// Treats an explicit `null` like an omitted cache counter.
+fn cache_tokens<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Usage of tools executed by the server.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ServerToolUsage {
-    /// Number of web searches performed during this request.
-    ///
-    /// Bounded by the `max_uses` parameter if specified in the tool configuration.
+    /// Number of web searches performed.
     #[serde(default)]
     pub web_search_requests: u32,
-    /// Number of web fetches performed during this request.
+    /// Number of web pages fetched.
     #[serde(default)]
     pub web_fetch_requests: u32,
 }
 
-/// Token usage statistics for streaming responses.
-///
-/// Unlike [`Usage`], fields are optional because streaming events may provide partial usage
-/// information. The `message_start` event typically provides `input_tokens`, while
-/// `message_delta` provides `output_tokens` as the response completes.
+/// Cumulative counts in a stream update. Individual counts may be absent.
 #[derive(Debug, Deserialize)]
 pub struct StreamingUsage {
-    /// Tokens sent to the model that were not served from cache.
+    /// Input tokens not served from cache or written to it.
     pub input_tokens: Option<u32>,
     /// Tokens generated by the model so far.
     pub output_tokens: Option<u32>,
-    /// Tokens written to the prompt cache during this request.
-    ///
-    /// See [`Usage::cache_creation_input_tokens`] for details.
+    /// Tokens written to the prompt cache.
     pub cache_creation_input_tokens: Option<u32>,
-    /// Tokens read from the prompt cache during this request.
-    ///
-    /// See [`Usage::cache_read_input_tokens`] for details.
+    /// Tokens read from the prompt cache.
     pub cache_read_input_tokens: Option<u32>,
-    /// Usage statistics for server-side tools like web search.
-    ///
-    /// Present when server-side tools were invoked during the request.
+    /// Usage of server-side tools.
     pub server_tool_use: Option<ServerToolUsage>,
 }
 
-/// A message from the streaming API.
-///
-/// This has a different structure from MessagesResponse since the streaming API
-/// has nullable fields that get filled in during the stream.
+/// An assistant message whose stop reason may not yet be known.
 #[derive(Debug, Deserialize)]
 pub struct StreamingMessage {
-    /// The ID of the response.
+    /// Identifier of the response.
     pub id: String,
-    /// The model used to generate the response.
+    /// Model generating the response.
     pub model: String,
-    /// The reason the response was stopped (initially null).
+    /// Reason generation ended, once known.
     pub stop_reason: Option<StopReason>,
-    /// The sequence that caused the response to be stopped (initially null).
+    /// Custom stop sequence matched by the model, if any.
     pub stop_sequence: Option<String>,
-    /// Additional details when `stop_reason` is `Refusal`.
-    ///
-    /// Contains the refusal category and explanation.
-    #[serde(default)]
+    /// Additional information about the stop, such as a refusal category.
     pub stop_details: Option<Value>,
-    /// The usage statistics for the request.
+    /// Token counts at the start of the message.
     pub usage: Usage,
-    /// The role of the message.
+    /// Author of the message.
     pub role: Role,
-    /// The contents of the message (initially empty).
+    /// Ordered blocks, initially empty.
     pub content: Vec<Content>,
-    /// Context management information (beta feature).
-    ///
-    /// Present when context editing strategies are applied in long conversations.
-    #[serde(default)]
+    /// Context edits applied by the server.
     pub context_management: Option<Value>,
 }
 
 impl StreamingMessage {
-    /// Update this message with a delta from a MessageDelta event.
+    /// Applies the stop information provided by a [`StreamEvent::MessageDelta`].
     pub fn update(&mut self, delta: MessageDelta) {
         if let Some(stop_reason) = delta.stop_reason {
             self.stop_reason = Some(stop_reason);
@@ -616,231 +734,430 @@ impl StreamingMessage {
         if let Some(stop_sequence) = delta.stop_sequence {
             self.stop_sequence = Some(stop_sequence);
         }
+        if let Some(stop_details) = delta.stop_details {
+            self.stop_details = Some(stop_details);
+        }
     }
 }
 
-/// Decoded event from the streaming API.
+/// A decoded server-sent event from the Messages API.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(try_from = "Tagged")]
 pub enum StreamEvent {
     /// Start of a message.
-    ///
-    /// The content of the message will be empty.
-    MessageStart { message: StreamingMessage },
+    MessageStart {
+        /// Initial message before content blocks arrive.
+        message: StreamingMessage,
+    },
     /// Start of a content block.
-    ContentBlockStart { index: u32, content_block: Content },
-    /// Delta update to a content block.
-    ContentBlockDelta { index: u32, delta: Delta },
+    ContentBlockStart {
+        /// Position in the final message.
+        index: u32,
+        /// Initial block, possibly already complete.
+        content_block: Content,
+    },
+    /// Incremental update to a block.
+    ContentBlockDelta {
+        /// Position of the block to update.
+        index: u32,
+        /// Data to append.
+        delta: Delta,
+    },
     /// End of a content block.
-    ContentBlockStop { index: u32 },
-    /// Delta update to the message.
+    ContentBlockStop {
+        /// Position of the completed block.
+        index: u32,
+    },
+    /// Update to the message as a whole.
     MessageDelta {
+        /// Changes to message metadata.
         delta: MessageDelta,
+        /// Cumulative usage, not an increment.
         usage: Option<StreamingUsage>,
     },
     /// End of the message.
     MessageStop,
-    /// Ping event (no data).
+    /// Keepalive without message data.
     Ping,
-    /// Error event.
-    Error { error: ApiError },
-    /// Unknown event type that should be handled gracefully.
-    ///
-    /// It had a valid `type` tag, but nothing more is known about it.
-    #[serde(skip)]
+    /// The server encountered an error during streaming.
+    Error {
+        /// Details supplied by the server.
+        error: ApiError,
+    },
+    /// Event with an unrecognized string discriminator.
     Unknown {
-        event_type: Vec<u8>,
-        contents: serde_json::Value,
+        /// Value of the `type` field.
+        event_type: String,
+        /// Complete event, including its discriminator.
+        contents: Value,
     },
 }
 
-/// Delta types for content block updates.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Delta {
-    TextDelta { text: String },
-    InputJsonDelta { partial_json: String },
-    ThinkingDelta { thinking: String },
-    SignatureDelta { signature: String },
+impl TryFrom<Tagged> for StreamEvent {
+    type Error = serde_json::Error;
+
+    fn try_from(mut event: Tagged) -> Result<Self, serde_json::Error> {
+        Ok(match event.kind.as_str() {
+            "message_start" => Self::MessageStart {
+                message: event.take("message")?,
+            },
+            "content_block_start" => Self::ContentBlockStart {
+                index: event.take("index")?,
+                content_block: event.take("content_block")?,
+            },
+            "content_block_delta" => Self::ContentBlockDelta {
+                index: event.take("index")?,
+                delta: event.take("delta")?,
+            },
+            "content_block_stop" => Self::ContentBlockStop {
+                index: event.take("index")?,
+            },
+            "message_delta" => Self::MessageDelta {
+                delta: event.take("delta")?,
+                usage: serde_json::from_value(event.fields.remove("usage").unwrap_or_default())?,
+            },
+            "message_stop" => Self::MessageStop,
+            "ping" => Self::Ping,
+            "error" => Self::Error {
+                error: event.take("error")?,
+            },
+            _ => Self::Unknown {
+                event_type: event.kind.clone(),
+                contents: event.into_value(),
+            },
+        })
+    }
 }
 
-/// Delta updates to the message itself.
-///
-/// # Example
-///
-/// ```
-/// use claus::anthropic::{StreamingMessage, MessageDelta, StopReason, Role, Usage};
-///
-/// let mut message = StreamingMessage {
-///     id: "msg_123".to_string(),
-///     model: "claude-test".to_string(),
-///     stop_reason: None,
-///     stop_sequence: None,
-///     stop_details: None,
-///     usage: Usage {
-///         input_tokens: 10,
-///         output_tokens: 5,
-///         cache_creation_input_tokens: 0,
-///         cache_read_input_tokens: 0,
-///     },
-///     role: Role::Assistant,
-///     content: vec![],
-///     context_management: None,
-/// };
-///
-/// let delta = MessageDelta {
-///     stop_reason: Some(StopReason::EndTurn),
-///     stop_sequence: None,
-/// };
-///
-/// message.update(delta);
-/// assert_eq!(message.stop_reason, Some(StopReason::EndTurn));
-/// ```
-#[derive(Debug, Deserialize, Clone)]
+/// Incremental data for a streaming content block.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "Tagged")]
+pub enum Delta {
+    /// Text to append to a text block.
+    TextDelta {
+        /// Next text fragment.
+        text: String,
+    },
+    /// Fragment of a tool's input object.
+    InputJsonDelta {
+        /// Concatenate fragments before parsing as JSON.
+        partial_json: String,
+    },
+    /// Citation to append to a text block.
+    CitationsDelta {
+        /// Source and location supporting the text.
+        citation: Value,
+    },
+    /// Text to append to a thinking block.
+    ThinkingDelta {
+        /// Next thinking fragment.
+        thinking: String,
+    },
+    /// Signature for the current thinking block.
+    SignatureDelta {
+        /// Opaque data to preserve with the block.
+        signature: String,
+    },
+    /// Unrecognized delta, including its original `type`.
+    Unknown(Value),
+}
+
+impl TryFrom<Tagged> for Delta {
+    type Error = serde_json::Error;
+
+    fn try_from(mut delta: Tagged) -> Result<Self, Self::Error> {
+        Ok(match delta.kind.as_str() {
+            "text_delta" => Self::TextDelta {
+                text: delta.take("text")?,
+            },
+            "input_json_delta" => Self::InputJsonDelta {
+                partial_json: delta.take("partial_json")?,
+            },
+            "citations_delta" => Self::CitationsDelta {
+                citation: Value::Object(delta.take("citation")?),
+            },
+            "thinking_delta" => Self::ThinkingDelta {
+                thinking: delta.take("thinking")?,
+            },
+            "signature_delta" => Self::SignatureDelta {
+                signature: delta.take("signature")?,
+            },
+            _ => Self::Unknown(delta.into_value()),
+        })
+    }
+}
+
+/// Changes to the stop information of a [`StreamingMessage`].
+#[derive(Clone, Debug, Deserialize)]
 pub struct MessageDelta {
+    /// Reason generation ended, once known.
     pub stop_reason: Option<StopReason>,
+    /// Custom stop sequence matched by the model, if any.
     pub stop_sequence: Option<String>,
+    /// Additional information about the stop, such as a refusal category.
+    pub stop_details: Option<Value>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Content, Delta, StopReason, StreamEvent, Usage};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
 
+    use super::{
+        ApiErrorKind, Content, Delta, Message, StopReason, StreamEvent, WebSearchToolResultContent,
+    };
+
+    /// Embeds an event in another protocol, as in CLI output.
+    #[derive(Deserialize)]
+    struct Envelope {
+        /// Event carried by the protocol.
+        event: StreamEvent,
+    }
+
+    /// Replayed user messages can use the API's string shorthand.
     #[test]
-    fn test_deserialize_content_block_delta_text() {
-        let data = br#"{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}"#;
+    fn string_content_becomes_a_text_block() {
+        let message: Message =
+            serde_json::from_str(r#"{"role":"user","content":"hello"}"#).expect("string shorthand");
+        assert_eq!(message.content[0].as_text(), Some("hello"));
+    }
 
-        let result: StreamEvent = serde_json::from_slice(data).unwrap();
-        match result {
-            StreamEvent::ContentBlockDelta { index, delta } => {
-                assert_eq!(index, 0);
-                match delta {
-                    Delta::TextDelta { text } => assert_eq!(text, "Hello"),
-                    _ => panic!("Expected TextDelta"),
+    /// Opaque blocks can appear directly in a turn or inside tool results.
+    #[test]
+    fn message_replay_preserves_opaque_blocks_and_extensions() {
+        let wire = json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "opaque", "extra": true},
+                {"type": "redacted_thinking", "data": "encrypted"},
+                {"type": "text", "text": "hello", "citations": [{"type": "new_location"}]},
+                {"type": "future", "payload": [1, null, {"type": "nested"}]},
+                {
+                    "type": "tool_use", "id": "a", "name": "read", "input": {},
+                    "caller": {"type": "direct"}
+                }
+            ]
+        });
+        let message: Message = serde_json::from_value(wire.clone()).expect("assistant blocks");
+        assert!(matches!(message.content[0], Content::Thinking { .. }));
+        assert!(matches!(message.content[3], Content::Unknown(_)));
+        assert_eq!(
+            serde_json::to_value(message).expect("serialize message"),
+            wire
+        );
+
+        let result = json!({
+            "type": "tool_result", "tool_use_id": "a", "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}
+                },
+                {"type": "image"},
+                {"type": "future", "opaque": "data"}
+            ]
+        });
+        let block: Content = serde_json::from_value(result.clone()).expect("tool result");
+        assert_eq!(
+            serde_json::to_value(block).expect("serialize result"),
+            result
+        );
+    }
+
+    /// A tool call must have a single unambiguous name.
+    #[test]
+    fn rejects_duplicate_tool_names() {
+        let input = r#"{"role":"assistant","content":[{
+            "type":"tool_use","id":"a","name":"first","name":"second","input":{}
+        }]}"#;
+        assert!(serde_json::from_str::<Message>(input).is_err());
+    }
+
+    /// Thinking can begin before the signature delta arrives.
+    #[test]
+    fn thinking_can_start_unsigned() {
+        let start = json!({"type":"content_block_start", "index":0,
+            "content_block":{"type":"thinking", "thinking":""}});
+        assert!(matches!(
+            serde_json::from_value::<StreamEvent>(start),
+            Ok(StreamEvent::ContentBlockStart {
+                content_block: Content::Thinking {
+                    signature: None,
+                    ..
+                },
+                ..
+            })
+        ));
+    }
+
+    /// Server tools return a result block even if the operation failed.
+    #[test]
+    fn web_search_replays_results_and_failures() {
+        for content in [
+            json!([{
+                "type": "web_search_result", "title": "Rust", "url": "https://rust-lang.org",
+                "encrypted_content": "opaque", "page_age": null
+            }]),
+            json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}),
+        ] {
+            let wire = json!({
+                "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": content
+            });
+            let block: Content = serde_json::from_value(wire.clone()).expect("web search");
+            let Content::WebSearchToolResult { content, .. } = &block else {
+                panic!("expected a web search result");
+            };
+            match content {
+                WebSearchToolResultContent::Results(pages) => assert_eq!(pages[0].title, "Rust"),
+                WebSearchToolResultContent::Error { error_code } => {
+                    assert_eq!(error_code, "unavailable")
                 }
             }
-            _ => panic!("Expected ContentBlockDelta"),
+            assert_eq!(serde_json::to_value(block).expect("serialize search"), wire);
         }
     }
 
+    /// The start and final update provide different parts of a response.
     #[test]
-    fn test_deserialize_message_start() {
-        let data = br#"{"type": "message_start", "message": {"id": "msg_1nZdL29xx5MUA1yADyHTEsnR8uuvGzszyY", "type": "message", "role": "assistant", "content": [], "model": "claude-opus-4-20250514", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 25, "output_tokens": 1}}}"#;
+    fn streaming_updates_preserve_stop_details_and_nullable_counts() {
+        let start = json!({"type": "message_start", "message": {
+            "id": "msg_1", "role": "assistant", "model": "test", "content": [],
+            "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 25, "output_tokens": 1, "cache_read_input_tokens": null}
+        }});
+        let StreamEvent::MessageStart { mut message } =
+            serde_json::from_value(start).expect("start")
+        else {
+            panic!("expected message_start");
+        };
+        assert_eq!(message.usage.cache_read_input_tokens, 0);
+        assert_eq!(message.usage.cache_creation_input_tokens, 0);
+        assert_eq!(message.stop_reason, None);
 
-        let result = crate::deserialize_event(data).unwrap();
-        match result {
-            StreamEvent::MessageStart { message } => {
-                // Now properly deserializes with the new StreamingMessage type
-                assert_eq!(message.id, "msg_1nZdL29xx5MUA1yADyHTEsnR8uuvGzszyY");
-                assert_eq!(message.model, "claude-opus-4-20250514");
-                assert_eq!(message.stop_reason, None); // nullable in streaming
-                assert_eq!(message.stop_sequence, None); // nullable in streaming
-                assert_eq!(message.usage.input_tokens, 25);
-                assert_eq!(message.usage.output_tokens, 1);
-                assert!(message.content.is_empty());
-            }
-            other => {
-                panic!("Expected MessageStart event, but got: {:?}", other);
-            }
+        let update = json!({"type": "message_delta", "delta": {
+            "stop_reason": "refusal", "stop_details": {"type": "refusal", "category": "other"}
+        }, "usage": {"output_tokens": 38}});
+        let StreamEvent::MessageDelta { delta, usage } =
+            serde_json::from_value(update).expect("update")
+        else {
+            panic!("expected message_delta");
+        };
+        assert_eq!(usage.expect("usage").output_tokens, Some(38));
+        message.update(delta);
+        assert_eq!(message.stop_reason, Some(StopReason::Refusal));
+        assert_eq!(message.stop_details.expect("details")["category"], "other");
+    }
+
+    /// A new stop reason should not make a whole conversation unreadable.
+    #[test]
+    fn stop_reasons_round_trip_including_future_values() {
+        for (wire, expected) in [
+            (
+                "model_context_window_exceeded",
+                StopReason::ModelContextWindowExceeded,
+            ),
+            (
+                "schema_enforcement_failed",
+                StopReason::SchemaEnforcementFailed,
+            ),
+            ("server_timeout", StopReason::ServerTimeout),
+            ("future", StopReason::Unknown("future".to_owned())),
+        ] {
+            let reason: StopReason = serde_json::from_value(json!(wire)).expect("stop reason");
+            assert_eq!(reason, expected);
+            assert_eq!(
+                serde_json::to_value(reason).expect("serialize reason"),
+                wire
+            );
         }
     }
 
+    /// Streamed errors should remain actionable even for new categories.
     #[test]
-    fn test_deserialize_message_delta() {
-        let data = br#"{"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 38}}"#;
+    fn unknown_errors_retain_the_server_explanation() {
+        let wire = json!({"type": "error", "error": {
+            "type": "new_error", "message": "try again", "details": {"error_code": "example"}
+        }});
+        let StreamEvent::Error { error } =
+            serde_json::from_value(wire.clone()).expect("error event")
+        else {
+            panic!("expected an API error");
+        };
+        assert_eq!(error.kind, ApiErrorKind::Unknown("new_error".to_owned()));
+        assert!(error.to_string().contains("try again"));
+        assert_eq!(
+            serde_json::to_value(error).expect("serialize error"),
+            wire["error"]
+        );
+    }
 
-        let result = crate::deserialize_event(data).unwrap();
-        match result {
-            StreamEvent::MessageDelta { delta, usage } => {
-                assert_eq!(delta.stop_reason, Some(StopReason::EndTurn));
-                assert_eq!(delta.stop_sequence, None);
-                assert_eq!(usage.unwrap().output_tokens, Some(38));
-            }
-            StreamEvent::Unknown {
+    /// The fallback must not depend on the caller that decodes the event.
+    #[test]
+    fn unknown_events_work_at_the_root_and_inside_envelopes() {
+        let data = br#"{"type":"future_event","data":[1,2]}"#;
+        let wire: Value = serde_json::from_slice(data).expect("event JSON");
+        let root = serde_json::from_slice(data).expect("root event");
+        let nested: Envelope = serde_json::from_value(json!({"event": wire})).expect("envelope");
+        for event in [root, nested.event] {
+            let StreamEvent::Unknown {
                 event_type,
                 contents,
-            } => {
-                eprintln!(
-                    "Got Unknown: {:?}, contents: {:?}",
-                    String::from_utf8_lossy(&event_type),
-                    contents
-                );
-                panic!("Expected MessageDelta but got Unknown");
-            }
-            other => {
-                panic!("Expected MessageDelta event, but got: {:?}", other);
+            } = event
+            else {
+                panic!("expected unknown event");
+            };
+            assert_eq!(event_type, "future_event");
+            assert_eq!(contents, wire);
+        }
+    }
+
+    /// Only the unrecognized part of a block update needs a fallback.
+    #[test]
+    fn block_deltas_preserve_the_enclosing_event() {
+        for payload in [
+            json!({"type": "text_delta", "text": "hello"}),
+            json!({"type": "citations_delta", "citation": {"type": "new_location"}}),
+            json!({"type": "future_delta", "more": true}),
+        ] {
+            let wire = json!({"type": "content_block_delta", "index": 2, "delta": payload});
+            let StreamEvent::ContentBlockDelta { index, delta } =
+                serde_json::from_value(wire).expect("block delta")
+            else {
+                panic!("expected content block delta");
+            };
+            assert_eq!(index, 2);
+            match delta {
+                Delta::TextDelta { text } => assert_eq!(text, payload["text"]),
+                Delta::CitationsDelta { citation } => assert_eq!(citation, payload["citation"]),
+                Delta::Unknown(value) if payload["type"] == "future_delta" => {
+                    assert_eq!(value, payload);
+                }
+                other => panic!("unexpected delta: {other:?}"),
             }
         }
     }
 
+    /// A bad payload is not evidence that the protocol added a new event.
     #[test]
-    fn test_usage_with_cache_fields() {
-        let data = br#"{"input_tokens": 100, "output_tokens": 50, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 500}"#;
-        let usage: Usage = serde_json::from_slice(data).expect("should deserialize");
-        assert_eq!(usage.input_tokens, 100);
-        assert_eq!(usage.output_tokens, 50);
-        assert_eq!(usage.cache_creation_input_tokens, 1000);
-        assert_eq!(usage.cache_read_input_tokens, 500);
-    }
-
-    #[test]
-    fn test_usage_without_cache_fields() {
-        let data = br#"{"input_tokens": 100, "output_tokens": 50}"#;
-        let usage: Usage = serde_json::from_slice(data).expect("should deserialize");
-        assert_eq!(usage.cache_creation_input_tokens, 0);
-        assert_eq!(usage.cache_read_input_tokens, 0);
-    }
-
-    #[test]
-    fn test_deserialize_server_tool_use() {
-        let data = br#"{"type": "content_block_start", "index": 0, "content_block": {"type": "server_tool_use", "id": "srvtoolu_xxx", "name": "web_search", "input": {"query": "rust programming"}}}"#;
-        let event: StreamEvent = serde_json::from_slice(data).expect("should deserialize");
-        match event {
-            StreamEvent::ContentBlockStart {
-                content_block: Content::ServerToolUse { id, name, input },
-                ..
-            } => {
-                assert_eq!(id, "srvtoolu_xxx");
-                assert_eq!(name, "web_search");
-                assert_eq!(input["query"], "rust programming");
-            }
-            _ => panic!("expected ContentBlockStart with ServerToolUse"),
-        }
-    }
-
-    #[test]
-    fn test_deserialize_web_search_result() {
-        let data = br#"{"type": "content_block_start", "index": 1, "content_block": {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_xxx", "content": [{"type": "web_search_result", "title": "Rust Programming Language", "url": "https://www.rust-lang.org/", "encrypted_content": "...", "page_age": "2 days ago"}]}}"#;
-        let event: StreamEvent = serde_json::from_slice(data).expect("should deserialize");
-        match event {
-            StreamEvent::ContentBlockStart {
-                content_block:
-                    Content::WebSearchToolResult {
-                        tool_use_id,
-                        content,
-                    },
-                ..
-            } => {
-                assert_eq!(tool_use_id, "srvtoolu_xxx");
-                assert_eq!(content.len(), 1);
-                assert_eq!(content[0].title, "Rust Programming Language");
-                assert_eq!(content[0].url, "https://www.rust-lang.org/");
-                assert_eq!(content[0].page_age, Some("2 days ago".to_string()));
-            }
-            _ => panic!("expected ContentBlockStart with WebSearchToolResult"),
-        }
-    }
-
-    #[test]
-    fn test_deserialize_unknown_content() {
-        let data = br#"{"type": "content_block_start", "index": 0, "content_block": {"type": "future_content_type", "some_field": "value"}}"#;
-        let event: StreamEvent = serde_json::from_slice(data).expect("should deserialize");
-        match event {
-            StreamEvent::ContentBlockStart {
-                content_block: Content::Unknown,
-                ..
-            } => {}
-            _ => panic!("expected ContentBlockStart with Unknown"),
+    fn malformed_known_events_remain_errors() {
+        for wire in [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}),
+            json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": 42}
+            }),
+            json!({"type": "error", "error": {"type": "overloaded_error"}}),
+            json!({"type": "message_start"}),
+            json!({"type": 123}),
+            json!({}),
+        ] {
+            assert!(
+                serde_json::from_value::<StreamEvent>(wire.clone()).is_err(),
+                "{wire}"
+            );
+            assert!(
+                serde_json::from_value::<Envelope>(json!({"event": wire})).is_err(),
+                "{wire}"
+            );
         }
     }
 }

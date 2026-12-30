@@ -1,145 +1,110 @@
-//! Conversation management for ongoing chats with the API.
+//! Manages conversation history across requests to the Messages API.
 //!
-//! To interact, a caller creates a conversation, then calls [`Conversation::user_message`] to
-//! obtain a message it is expected to send to the API.
+//! [`Conversation::user_message`] builds a request without sending it. Send it
+//! with your HTTP client, then pass the response body to
+//! [`Conversation::handle_response`]. Process the returned [`Action`] before
+//! sending another user message.
 //!
-//! Once a response to this message is received, the caller should call
-//! [`Conversation::handle_response`] to handle the response from the API.
+//! Each [`Conversation`] keeps its own history, system prompt and tools. Share
+//! one [`Api`] across conversations and save each conversation separately with
+//! [`serde`] or the JSON helpers below.
 //!
-//! Calls to [`Conversation::handle_response`] will return an [`Action`], which the caller must
-//! process (see [`Action`] for more details).
+//! # Example
 //!
-//! ## State management
-//!
-//! Every conversation holds a series of messages and some configuration, since the Anthropic API
-//! does not persist any state remotely. For one, this means that any number of conversations can
-//! be created and managed in parallel, using the same [`Api`] instance.
-//!
-//! To persist the state of a conversation the [`Conversation`] itself can be serialized and
-//! deserialized using [`serde`]. Additionally the convenience [`Conversation::to_json`] and
-//! [`Conversation::from_json`] methods can be used.
-//!
-//! ## Example
-//!
-//! ```no_run
+//! ```
 //! use claus::{Api, conversation::Conversation};
 //!
-//! let api = Api::new("sk-ant-api03-...");
+//! let api = Api::new("example-key");
 //! let mut conversation = Conversation::new();
+//! conversation.set_system("Keep replies brief.");
+//! let request = conversation.user_message(&api, "Hello!");
 //!
-//! // Set a system prompt
-//! conversation.set_system("You are a helpful assistant.");
-//!
-//! // Send a user message
-//! let http_request = conversation.user_message(&api, "Hello!");
-//!
-//! // ... send http_request and get response_json ...
-//! # let response_json = r#"{"type":"message","id":"msg_123","model":"claude-sonnet-4-20250514","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5},"role":"assistant","content":[{"type":"text","text":"Hello!"}]}"#;
-//!
-//! // Handle the response
-//! match conversation.handle_response(response_json) {
-//!     Ok(action) => {
-//!         for item in action.contents {
-//!             println!("Assistant: {}", item);
-//!         }
-//!     },
-//!     Err(e) => eprintln!("Error: {}", e),
+//! // Send `request` with your HTTP client to obtain `response_json`.
+//! # let response_json = r#"{
+//! #     "type": "message", "id": "msg_123", "model": "example-model",
+//! #     "role": "assistant", "stop_reason": "end_turn",
+//! #     "usage": {"input_tokens": 10, "output_tokens": 5},
+//! #     "content": [{"type": "text", "text": "Hello!"}]
+//! # }"#;
+//! let action = conversation.handle_response(response_json)?;
+//! for item in action.contents {
+//!     println!("Assistant: {item}");
 //! }
 //!
-//! // Save conversation state
-//! let mut buffer = Vec::new();
-//! conversation.to_json(&mut buffer).unwrap();
-//!
-//! // Later, restore conversation state
-//! let restored_conversation = Conversation::from_json(&buffer[..]).unwrap();
+//! let mut saved = Vec::new();
+//! conversation.to_json(&mut saved)?;
+//! let restored = Conversation::from_json(saved.as_slice())?;
+//! assert_eq!(restored.history().len(), 2);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
-//!
 
 use std::{io, sync::Arc};
 
+use imbl::Vector;
 use serde::{Deserialize, Serialize};
 
-use crate::{Api, ResponseError, anthropic, anthropic::Message, http_request::HttpRequest};
+use crate::{
+    Api, MessagesRequestBuilder, ResponseError,
+    anthropic::{Content, Message, MessagesResponse, Role, Tool, ToolResult},
+    deserialize_response,
+    http_request::HttpRequest,
+};
 
-/// Actions that the caller needs to take based on an API response.
+/// The assistant's reply for the caller to process.
 ///
-/// In general the caller should iterate over the content items, optionally showing them to the
-/// user. Any tool uses should be resolved and their results collected.
-///
-/// Once all contents have been processed, if there were any tool uses, the caller must call
-/// [`Conversation::tool_results`] next.
-///
-/// Otherwise the caller is free to send the next user message through
-/// [`Conversation::user_message`].
+/// For each [`Content::ToolUse`], collect a result and submit all results in
+/// one call to [`Conversation::tool_results`]. If there are no such blocks,
+/// continue with [`Conversation::user_message`].
 #[derive(Debug)]
 pub struct Action {
-    pub contents: Vec<anthropic::Content>,
+    /// Content blocks in the order the assistant returned them.
+    pub contents: Vec<Content>,
 }
 
-/// A conversation that manages message history and generates HTTP requests.
-#[derive(Debug, Serialize, Deserialize)]
+/// Stores the history and configuration used to build each request.
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Conversation {
-    /// The system prompt for the conversation.
+    /// Instructions sent separately from the message history.
     system: Option<Arc<str>>,
-    /// The conversation's message history.
-    messages: im::Vector<anthropic::Message>,
-    /// Tools available for the model to use.
-    tools: im::Vector<anthropic::Tool>,
+    /// User and assistant messages in chronological order.
+    messages: Vector<Message>,
+    /// Tools available to the assistant.
+    tools: Vector<Tool>,
 }
 
 impl Conversation {
-    /// Creates a new conversation.
+    /// Creates an empty conversation.
     pub fn new() -> Self {
-        Self {
-            system: None,
-            messages: im::Vector::new(),
-            tools: im::Vector::new(),
-        }
+        Self::default()
     }
 
-    /// Sets the system prompt for the conversation.
-    ///
-    /// By default, the system prompt is not set.
+    /// Sets the system prompt for subsequent requests.
     pub fn set_system<S: Into<Arc<str>>>(&mut self, system: S) -> &mut Self {
         self.system = Some(system.into());
         self
     }
 
-    /// Adds a user message and returns an HTTP request to send.
-    ///
-    /// The message will automatically be added to the conversation history.
+    /// Appends a user message and builds a request with the full history.
     pub fn user_message<S: Into<String>>(&mut self, api: &Api, user_message: S) -> HttpRequest {
-        let message = anthropic::Message::from_text(anthropic::Role::User, user_message);
-        self.build_message(api, message)
+        self.build_message(api, Message::from_text(Role::User, user_message))
     }
 
-    /// Adds tool results to the conversation and returns an HTTP request to send.
-    ///
-    /// The tool results will be added as a user message to the conversation history.
-    pub fn tool_results(
-        &mut self,
-        api: &Api,
-        tool_results: Vec<anthropic::ToolResult>,
-    ) -> HttpRequest {
-        let content = tool_results
-            .into_iter()
-            .map(anthropic::Content::ToolResult)
-            .collect();
-
-        let message = anthropic::Message {
-            role: anthropic::Role::User,
-            content,
+    /// Appends all tool results as one user message and builds the next request.
+    pub fn tool_results(&mut self, api: &Api, tool_results: Vec<ToolResult>) -> HttpRequest {
+        let message = Message {
+            role: Role::User,
+            content: tool_results.into_iter().map(Content::ToolResult).collect(),
         };
         self.build_message(api, message)
     }
 
-    /// Common logic for building and sending messages.
-    fn build_message(&mut self, api: &Api, message: anthropic::Message) -> HttpRequest {
+    /// Records the outgoing message and applies the conversation settings.
+    fn build_message(&mut self, api: &Api, message: Message) -> HttpRequest {
         self.messages.push_back(message);
 
-        let mut builder = crate::MessagesRequestBuilder::new().set_messages(self.messages.clone());
+        let mut builder = MessagesRequestBuilder::new().set_messages(self.messages.clone());
 
-        if let Some(ref system) = self.system {
+        if let Some(system) = &self.system {
             builder = builder.system(system.clone());
         }
 
@@ -150,17 +115,14 @@ impl Conversation {
         builder.build(api)
     }
 
-    /// Handles the response from the API and returns the actions to take.
+    /// Records the assistant's message and returns its contents for processing.
     ///
-    /// This method parses the response, adds the assistant's message to the conversation
-    /// history, and returns the appropriate [`Action`] for the caller to take.
-    ///
-    /// Note that the caller must fully handle [`Action`] before calling
-    /// [`Conversation::user_message`] again, see the types documentation for details.
+    /// Process the [`Action`] before the next request. Errors leave the history
+    /// unchanged. If schema enforcement fails, this returns
+    /// [`ResponseError::SchemaEnforcementFailed`] instead of a tool call.
     pub fn handle_response(&mut self, response_json: &str) -> Result<Action, ResponseError> {
-        let response: anthropic::MessagesResponse = crate::deserialize_response(response_json)?;
+        let response: MessagesResponse = deserialize_response(response_json)?;
 
-        // Add assistant's message to history
         self.messages.push_back(response.message.clone());
 
         Ok(Action {
@@ -168,90 +130,133 @@ impl Conversation {
         })
     }
 
-    /// Serializes the conversation to JSON using the provided writer.
+    /// Writes the history, system prompt and tool definitions as JSON.
     pub fn to_json<W: io::Write>(&self, writer: W) -> Result<(), serde_json::Error> {
         serde_json::to_writer(writer, self)
     }
 
-    /// Deserializes a conversation from JSON using the provided reader.
+    /// Restores a conversation from JSON written by [`Self::to_json`].
     pub fn from_json<R: io::Read>(reader: R) -> Result<Self, serde_json::Error> {
         serde_json::from_reader(reader)
     }
 
-    /// Clears the conversation history.
+    /// Clears the message history but keeps the system prompt and tools.
     pub fn clear(&mut self) {
-        self.messages = im::Vector::new();
+        self.messages.clear();
     }
 
-    /// Returns the message history.
-    pub fn history(&self) -> &im::Vector<Message> {
+    /// Returns the messages in chronological order.
+    pub fn history(&self) -> &Vector<Message> {
         &self.messages
     }
 
-    /// Adds a tool to the conversation.
-    ///
-    /// Tools are available to the model and will be included in all subsequent requests.
-    pub fn add_tool(&mut self, tool: anthropic::Tool) -> &mut Self {
+    /// Makes an additional tool available for subsequent requests.
+    pub fn add_tool(&mut self, tool: Tool) -> &mut Self {
         self.tools.push_back(tool);
         self
     }
 
-    /// Sets the tools for the conversation.
-    ///
-    /// This replaces any existing tools with the provided ones.
-    pub fn set_tools<T: Into<im::Vector<anthropic::Tool>>>(&mut self, tools: T) -> &mut Self {
+    /// Replaces all tools available for subsequent requests.
+    pub fn set_tools<T: Into<Vector<Tool>>>(&mut self, tools: T) -> &mut Self {
         self.tools = tools.into();
         self
     }
 }
 
-impl Default for Conversation {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
+/// Tests conversation state across requests and persistence boundaries.
 #[cfg(test)]
 mod tests {
-    use schemars::JsonSchema;
+    use serde_json::{Value, json};
 
-    use crate::conversation::Conversation;
+    use super::Conversation;
+    use crate::{
+        Api, ResponseError,
+        anthropic::{Content, Tool, ToolResult},
+    };
 
-    #[derive(JsonSchema)]
-    #[allow(dead_code)]
-    struct TestToolInput {
-        /// A test parameter
-        param: String,
+    /// Builds a response containing a tool call, regardless of the stop reason.
+    fn tool_response(stop_reason: &str) -> Value {
+        json!({
+            "type": "message", "id": "msg_1", "model": "test-model",
+            "role": "assistant", "stop_reason": stop_reason,
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "content": [{
+                "type": "tool_use", "id": "call_1", "name": "weather",
+                "input": {"city": "Paris"}
+            }]
+        })
     }
 
+    /// Restores a tool exchange and reuses the saved settings for a new chat.
     #[test]
-    fn test_conversation_with_tools() {
-        let api = crate::Api::new("test-api-key");
+    fn tool_exchange_survives_json_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let api = Api::new("test-key");
         let mut conversation = Conversation::new();
+        let tool = Tool {
+            name: "weather".into(),
+            description: "Look up the weather in a city.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }),
+        };
+        conversation.set_system("Be brief.").add_tool(tool.clone());
+        let question = "How is the weather in Paris?";
+        let request = conversation.user_message(&api, question);
+        let initial: Value = serde_json::from_str(&request.body)?;
+        assert_eq!(initial["system"], "Be brief.");
+        assert_eq!(initial["tools"], json!([tool]));
 
-        // Create a test tool
-        let test_tool = crate::anthropic::Tool::new::<TestToolInput, _, _>(
-            "test_tool",
-            "A test tool for testing",
+        let response = tool_response("tool_use");
+        let action = conversation.handle_response(&response.to_string())?;
+        let [Content::ToolUse(call)] = action.contents.as_slice() else {
+            panic!("expected a single tool use");
+        };
+        assert_eq!(call.name, "weather");
+        assert_eq!(call.input, json!({"city": "Paris"}));
+        let result = ToolResult::success(call.id.clone(), "Sunny");
+        let request = conversation.tool_results(&api, vec![result]);
+        let follow_up: Value = serde_json::from_str(&request.body)?;
+        assert_eq!(
+            follow_up["messages"],
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": question}]},
+                {"role": "assistant", "content": response["content"]},
+                {"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "call_1", "content": "Sunny"
+                }]}
+            ])
         );
 
-        // Add the tool to the conversation
-        conversation.add_tool(test_tool);
-
-        // Create a user message request
-        let http_request = conversation.user_message(&api, "Hello, use the tool!");
-
-        // Verify the request includes tools
-        assert!(http_request.body.contains("\"tools\":["));
-        assert!(http_request.body.contains("\"name\":\"test_tool\""));
-        assert!(
-            http_request
-                .body
-                .contains("\"description\":\"A test tool for testing\"")
+        let mut saved = Vec::new();
+        conversation.to_json(&mut saved)?;
+        let mut restored = Conversation::from_json(saved.as_slice())?;
+        assert_eq!(
+            serde_json::to_value(restored.history())?,
+            follow_up["messages"]
         );
 
-        // Verify the message is also present
-        assert!(http_request.body.contains("\"messages\":["));
-        assert!(http_request.body.contains("\"Hello, use the tool!\""));
+        restored.clear();
+        let request = restored.user_message(&api, question);
+        assert_eq!(serde_json::from_str::<Value>(&request.body)?, initial);
+        Ok(())
+    }
+
+    /// Rejects unvalidated tool calls without recording the assistant's reply.
+    #[test]
+    fn schema_failure_returns_no_action_and_preserves_history() {
+        let mut conversation = Conversation::new();
+        conversation.user_message(&Api::new("test-key"), "Hello!");
+        let response = tool_response("schema_enforcement_failed");
+        assert!(matches!(
+            conversation.handle_response(&response.to_string()),
+            Err(ResponseError::SchemaEnforcementFailed)
+        ));
+        assert_eq!(conversation.history().len(), 1);
+        assert_eq!(
+            conversation.history()[0].content[0].as_text(),
+            Some("Hello!")
+        );
     }
 }
