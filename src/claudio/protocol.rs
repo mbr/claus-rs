@@ -364,6 +364,15 @@ impl ResultMessage {
     }
 }
 
+/// The CLI emits both absent and null values for unavailable usage data.
+fn nullable<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Token usage statistics in result message.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ResultUsage {
@@ -371,22 +380,22 @@ pub struct ResultUsage {
     #[serde(default)]
     pub input_tokens: u32,
     /// Cache creation input tokens.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub cache_creation_input_tokens: u32,
     /// Cache read input tokens.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub cache_read_input_tokens: u32,
     /// Output tokens.
     #[serde(default)]
     pub output_tokens: u32,
     /// Server tool use statistics.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub server_tool_use: ServerToolUsage,
     /// Service tier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub service_tier: String,
     /// Cache creation breakdown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub cache_creation: CacheCreation,
 }
 
@@ -555,6 +564,18 @@ mod tests {
             }
             _ => panic!("expected Result variant"),
         }
+    }
+
+    /// Unavailable accounting details must not invalidate a completed turn.
+    #[test]
+    fn accepts_nullable_usage_details() {
+        let mut turn = result();
+        turn["usage"] = json!({
+            "input_tokens": 9, "output_tokens": 3,
+            "cache_creation_input_tokens": null, "cache_read_input_tokens": null,
+            "server_tool_use": null, "service_tier": null, "cache_creation": null,
+        });
+        parse_output(&output(&[turn])).expect("completed turn");
     }
 
     /// Retains the assistant error category separately from message content.

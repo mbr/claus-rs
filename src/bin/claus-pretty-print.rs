@@ -28,11 +28,19 @@ fn run() -> io::Result<ExitCode> {
         output: stdout.lock(),
     };
     let mut status = ExitCode::SUCCESS;
+    let mut complete = false;
     for (index, line) in io::stdin().lock().lines().enumerate() {
         match parse_line(&line?) {
             Some(Ok(message)) => {
-                if matches!(&message, OutputMessage::Result(result) if result.is_error()) {
-                    status = ExitCode::FAILURE;
+                match &message {
+                    OutputMessage::Result(result) => {
+                        complete = true;
+                        if result.is_error() {
+                            status = ExitCode::FAILURE;
+                        }
+                    }
+                    OutputMessage::Unknown(_) => {}
+                    _ => complete = false,
                 }
                 printer.message(&message)?;
                 printer.output.flush()?;
@@ -48,6 +56,10 @@ fn run() -> io::Result<ExitCode> {
             }
             None => continue,
         }
+    }
+    if !complete {
+        eprintln!("stream ended without a result");
+        return Ok(ExitCode::FAILURE);
     }
     Ok(status)
 }
