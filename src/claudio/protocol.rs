@@ -1,325 +1,450 @@
-//! Newline-delimited JSON for `claude --print --output-format stream-json`.
+//! Record codec for bidirectional `stream-json` sessions.
 //!
-//! The CLI wraps [`crate::anthropic`] messages and events in session metadata.
-//! Use [`parse_line`] for live output and [`parse_output`] to check a completed
-//! run. Messages can include sensitive prompts, tool inputs and tool results.
+//! [`Record::decode`] takes one complete UTF-8 record, with or without LF.
+//! [`parse_line`] skips blank lines. Neither interprets history as live input.
+//! Callers own byte framing, bounds, backpressure and the original bytes. Both
+//! the records and detailed deserialization errors can contain private data.
+//! [`parse_output`] is for completed one-shot runs only.
+
+#[cfg(test)]
+mod tests;
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt,
     process::{ExitStatus, Output},
 };
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use super::{
+    control::{ControlCancelRequest, ControlRequest, ControlResponse},
+    system::SystemMessage,
+    unique::Unique,
+};
 use crate::anthropic::{
-    Content, Message, Role, ServerToolUsage, StreamEvent, StreamingMessage, Tagged,
+    Content, Message, Role, ServerToolUsage, StopReason, StreamEvent, StreamingMessage, ToolResult,
 };
 
-/// Error from running `claude`.
+/// A decoded output record with an exact view of the caller's bytes.
+///
+/// Archive `raw` rather than serializing the typed projection: extensions,
+/// whitespace and even the representation of message content may differ.
+pub struct Record<'a> {
+    /// Original bytes including any supplied line ending.
+    pub raw: &'a [u8],
+    /// Typed projection, independent of the lifetime of the input.
+    pub message: OutputMessage,
+}
+
+impl<'a> Record<'a> {
+    /// Decodes one nonblank record without consuming any subsequent bytes.
+    pub fn decode(raw: &'a [u8]) -> serde_json::Result<Self> {
+        Ok(Self {
+            raw,
+            message: serde_json::from_slice(raw)?,
+        })
+    }
+}
+
+/// Parses one line of CLI output, skipping blank lines.
+pub fn parse_line(line: &str) -> Option<serde_json::Result<OutputMessage>> {
+    (!line.trim_ascii().is_empty()).then(|| serde_json::from_str(line))
+}
+
+/// The first malformed record in a process capture.
+pub struct InvalidRecord {
+    /// One-based physical line number, including blank lines.
+    pub line: usize,
+    /// May quote private content; deliberately not part of the error chain.
+    pub detail: serde_json::Error,
+}
+
+/// Error checking a completed CLI invocation. Inspect details privately.
 #[derive(thiserror::Error)]
 pub enum RunError {
-    /// Process exited with non-zero status.
+    /// Non-zero exit without a decoded failure result.
     #[error("process exited with {status}")]
     ProcessFailed {
         /// Process exit status.
         status: ExitStatus,
-        /// Captured stderr.
+        /// Captured diagnostics, possibly sensitive.
         stderr: String,
+        /// Successfully decoded records, if any.
+        messages: Vec<OutputMessage>,
+        /// First malformed record, if present.
+        invalid: Option<InvalidRecord>,
     },
-    /// No output messages received.
+    /// No records received.
     #[error("no output messages")]
     NoMessages,
-    /// The CLI did not finish the turn with a result.
+    /// No result or the last turn did not finish.
     #[error("missing result")]
-    MissingResult,
-    /// The CLI reported a failed turn.
-    #[error("claude error: {}", result_error(.messages).unwrap_or("unknown"))]
-    ResultError {
-        /// All messages including the error result.
+    MissingResult {
+        /// Partial transcript, including any terminal diagnostic.
         messages: Vec<OutputMessage>,
+        /// Captured diagnostics, possibly sensitive.
+        stderr: String,
     },
-    /// Failed to parse a message.
-    #[error("failed to parse message")]
-    Parse(#[from] serde_json::Error),
+    /// The CLI reported a failed turn, even if a subsequent turn succeeded.
+    #[error("CLI reported a failed turn")]
+    ResultError {
+        /// All decoded messages, including failures and subsequent events.
+        messages: Vec<OutputMessage>,
+        /// First malformed record, if present.
+        invalid: Option<InvalidRecord>,
+        /// Process exit status, independent of the result flag.
+        status: ExitStatus,
+        /// Captured diagnostics, possibly sensitive.
+        stderr: String,
+    },
+    /// A malformed record in the process output.
+    #[error("invalid CLI record on line {}", .0.line)]
+    Parse(InvalidRecord),
 }
 
 impl fmt::Debug for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ProcessFailed { status, .. } => f
-                .debug_struct("ProcessFailed")
-                .field("status", status)
-                .finish_non_exhaustive(),
-            Self::ResultError { .. } => f.debug_struct("ResultError").finish_non_exhaustive(),
-            Self::NoMessages => f.write_str("NoMessages"),
-            Self::MissingResult => f.write_str("MissingResult"),
-            Self::Parse(error) => f
-                .debug_struct("Parse")
-                .field("line", &error.line())
-                .field("column", &error.column())
-                .finish_non_exhaustive(),
-        }
+        fmt::Display::fmt(self, f)
     }
 }
 
-/// Returns the first failed turn's diagnostic, even if other events followed.
-fn result_error(messages: &[OutputMessage]) -> Option<&str> {
-    let failed = messages.iter().find_map(|message| match message {
-        OutputMessage::Result(result) if result.is_error() => Some(result),
-        _ => None,
-    })?;
-    let fallback = match failed.subtype.as_str() {
-        "success" => "request failed",
-        subtype => subtype,
-    };
-    Some(
-        failed
-            .errors
-            .iter()
-            .chain(&failed.result)
-            .find(|text| !text.is_empty())
-            .map_or(fallback, String::as_str),
-    )
-}
-
-/// Parses one line of CLI output, skipping blank lines.
-pub fn parse_line(line: &str) -> Option<Result<OutputMessage, serde_json::Error>> {
-    parse_bytes(line.as_bytes())
-}
-
-/// Parses a line without replacing invalid UTF-8 in captured process output.
-fn parse_bytes(line: &[u8]) -> Option<Result<OutputMessage, serde_json::Error>> {
-    (!line.trim_ascii().is_empty()).then(|| serde_json::from_slice(line))
-}
-
-/// Parses captured CLI output and checks that all turns succeeded.
+/// Checks all results in captured stdout, not just the final record.
 ///
-/// A failed result takes precedence over a non-zero exit status, since the CLI
-/// can report failures on stdout alone. Notifications may follow a result.
-/// Malformed messages, empty output and unfinished turns are errors.
-///
-/// # Example
+/// Any failed result takes precedence over process exit status. Otherwise
+/// require a clean exit and a result for the final turn. Notifications and
+/// terminal command lifecycle events can follow that result. This check is not
+/// a live completion rule and cannot account for commands the CLI never saw.
 ///
 /// ```no_run
 /// use claus::claudio::{CliBuilder, protocol::{parse_output, OutputMessage}};
 ///
-/// let output = CliBuilder::headless()
-///     .prompt("Hello")
-///     .build()
-///     .output()
-///     .expect("failed to run");
-///
-/// for msg in parse_output(&output).expect("claude failed") {
-///     match msg {
-///         OutputMessage::Assistant(a) => {
-///             println!("Assistant: {:?}", a.message.content);
-///         }
-///         OutputMessage::Result(r) => {
-///             println!("Done: ${:.4}", r.total_cost_usd);
-///         }
-///         _ => {}
+/// let output = CliBuilder::headless().prompt("Hello").build().output()?;
+/// for message in parse_output(&output)? {
+///     if let OutputMessage::Result(result) = message {
+///         println!("{}", result.result.as_deref().unwrap_or_default());
 ///     }
 /// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn parse_output(output: &Output) -> Result<Vec<OutputMessage>, RunError> {
-    let parsed = output
-        .stdout
-        .split(|&byte| byte == b'\n')
-        .filter_map(parse_bytes)
-        .collect::<Result<Vec<_>, _>>();
-
-    let messages = match parsed {
-        Ok(messages) if result_error(&messages).is_some() => {
-            return Err(RunError::ResultError { messages });
+    let mut messages = Vec::new();
+    let mut invalid = None;
+    let mut completion = Completion::default();
+    for (index, line) in output.stdout.split(|&byte| byte == b'\n').enumerate() {
+        if line.trim_ascii().is_empty() {
+            continue;
         }
-        _ if !output.status.success() => {
-            return Err(RunError::ProcessFailed {
-                status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            });
+        match serde_json::from_slice::<OutputMessage>(line) {
+            Ok(message) => {
+                completion.observe(&message);
+                messages.push(message);
+            }
+            Err(detail) => {
+                invalid.get_or_insert(InvalidRecord {
+                    line: index + 1,
+                    detail,
+                });
+            }
         }
-        other => other?,
-    };
-
-    let last = messages
-        .iter()
-        .rev()
-        .find(|msg| !matches!(msg, OutputMessage::Unknown(_)));
-    match last {
-        Some(OutputMessage::Result(_)) => Ok(messages),
-        None if messages.is_empty() => Err(RunError::NoMessages),
-        _ => Err(RunError::MissingResult),
     }
+    if completion.failed() || !output.status.success() {
+        let status = output.status;
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(if completion.failed() {
+            RunError::ResultError {
+                messages,
+                invalid,
+                status,
+                stderr,
+            }
+        } else {
+            RunError::ProcessFailed {
+                invalid,
+                status,
+                stderr,
+                messages,
+            }
+        });
+    }
+    if let Some(error) = invalid {
+        return Err(RunError::Parse(error));
+    }
+    if messages.is_empty() {
+        return Err(RunError::NoMessages);
+    }
+    if !completion.is_complete() {
+        return Err(RunError::MissingResult {
+            messages,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(messages)
 }
 
-/// Session metadata shared by CLI messages.
+/// Session and causal metadata. Control records have a separate envelope.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Envelope {
-    /// Session identifier.
+    /// Native session identifier, stable across resumption.
     pub session_id: String,
-    /// Parent tool use ID if this message is part of a tool execution.
-    #[serde(default)]
+    /// Parent tool use for nested agent activity.
     pub parent_tool_use_id: Option<String>,
-    /// Message UUID.
-    pub uuid: String,
+    /// Event UUID, or the original input UUID on a replay.
+    pub uuid: Option<String>,
+    /// Originating subagent, when supplied.
+    pub agent_id: Option<String>,
+    /// Originating prompt, not the UUID of this event.
+    pub user_message_uuid: Option<String>,
+    /// Input UUIDs associated with a batched request.
+    #[serde(default)]
+    pub user_message_uuids: Vec<String>,
+    /// Native timestamp, retained without conversion.
+    pub timestamp: Option<String>,
 }
 
-/// One JSON object from the CLI's output stream.
-///
-/// Unrecognized types and system subtypes retain their full JSON payload.
-/// Malformed messages of a recognized type fail deserialization.
+/// A CLI output record. Unfamiliar types retain their complete JSON object.
 #[derive(Debug, Deserialize)]
-#[serde(try_from = "Tagged")]
+#[non_exhaustive]
+#[serde(try_from = "Unique")]
 pub enum OutputMessage {
-    /// Session initialization.
+    /// Initialization, status, compaction, tasks and other notifications.
     System(SystemMessage),
-    /// Wrapped Anthropic API streaming event.
+    /// Wrapped API event, which may overlap a complete assistant record.
     StreamEvent(StreamEventMessage),
-    /// Complete assistant message.
+    /// Complete assistant output.
     Assistant(AssistantMessage),
-    /// Echoed user message or tool result.
+    /// Replayed prompt, synthetic input or tool result.
     User(UserMessage),
-    /// Final result of a conversation turn.
+    /// Turn result, not necessarily the final record for a command.
     Result(ResultMessage),
-    /// Unmodeled message, including non-initialization system events.
+    /// Admission or completion of a caller-identified command.
+    CommandLifecycle(CommandLifecycle),
+    /// Rate-limit status or warning.
+    RateLimit(RateLimitEvent),
+    /// Request from the CLI that needs a host response.
+    ControlRequest(ControlRequest),
+    /// CLI response or echo of a host response.
+    ControlResponse(ControlResponse),
+    /// Withdrawal of an outstanding CLI request.
+    ControlCancelRequest(ControlCancelRequest),
+    /// Unrecognized type with its original tag and payload.
     Unknown(Value),
 }
 
-impl TryFrom<Tagged> for OutputMessage {
+/// Checks a finite capture for truncation and failed turns at EOF.
+///
+/// This is not a live readiness signal. A process can accept more prompts,
+/// emit late notifications or exit unsuccessfully after the last result.
+#[derive(Default)]
+pub struct Completion {
+    /// Observed admissions without a corresponding terminal lifecycle event.
+    active: BTreeSet<String>,
+    /// Whether a result followed the most recent turn activity.
+    result: bool,
+    /// A later success never clears a failure.
+    failed: bool,
+}
+
+impl Completion {
+    /// Accounts for a record without retaining any message content.
+    pub fn observe(&mut self, message: &OutputMessage) {
+        match message {
+            OutputMessage::CommandLifecycle(command) => match command.state {
+                CommandState::Queued | CommandState::Started => {
+                    self.active.insert(command.command_uuid.clone());
+                    self.result = false;
+                }
+                CommandState::Completed | CommandState::Cancelled => {
+                    self.active.remove(&command.command_uuid);
+                }
+                CommandState::Unknown(_) => {}
+            },
+            OutputMessage::System(SystemMessage::Init(_))
+            | OutputMessage::StreamEvent(_)
+            | OutputMessage::Assistant(_)
+            | OutputMessage::User(_) => self.result = false,
+            OutputMessage::Result(turn) => {
+                self.result = true;
+                self.failed |= turn.is_error();
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks for a final result and no unfinished command lifecycles at EOF.
+    pub fn is_complete(&self) -> bool {
+        self.result && self.active.is_empty()
+    }
+
+    /// Whether any turn reported failure, independent of lifecycle completion.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
+impl TryFrom<Unique> for OutputMessage {
     type Error = serde_json::Error;
 
-    fn try_from(tagged: Tagged) -> Result<Self, Self::Error> {
-        let value = tagged.into_value();
+    fn try_from(Unique(mut value): Unique) -> Result<Self, Self::Error> {
         match value["type"].as_str() {
-            Some("system") => match value["subtype"].as_str() {
-                Some("init") => serde_json::from_value(value).map(Self::System),
-                Some(_) => Ok(Self::Unknown(value)),
-                None => Err(Self::Error::custom("expected a string system `subtype`")),
-            },
+            Some("system") => serde_json::from_value(value).map(Self::System),
             Some("stream_event") => serde_json::from_value(value).map(Self::StreamEvent),
-            Some("assistant") => serde_json::from_value(value).map(Self::Assistant),
-            Some("user") => serde_json::from_value(value).map(Self::User),
+            Some("assistant") => {
+                if let Some(text) = value["message"]["content"].as_str() {
+                    value["message"]["content"] = serde_json::to_value([Content::from_text(text)])?;
+                }
+                let assistant: AssistantMessage = serde_json::from_value(value)?;
+                if assistant.message.role != Role::Assistant {
+                    return Err(Self::Error::custom("unexpected assistant role"));
+                }
+                Ok(Self::Assistant(assistant))
+            }
+            Some("user") => {
+                let user: UserMessage = serde_json::from_value(value)?;
+                if user.message.role != Role::User {
+                    return Err(Self::Error::custom("unexpected user role"));
+                }
+                Ok(Self::User(user))
+            }
             Some("result") => serde_json::from_value(value).map(Self::Result),
-            Some(_) => Ok(Self::Unknown(value)),
-            None => Err(Self::Error::custom("expected a string message `type`")),
+            Some("command_lifecycle") => serde_json::from_value(value).map(Self::CommandLifecycle),
+            Some("rate_limit_event") => serde_json::from_value(value).map(Self::RateLimit),
+            Some("control_request") => {
+                ControlRequest::try_from(Unique(value)).map(Self::ControlRequest)
+            }
+            Some("control_response") => {
+                ControlResponse::try_from(Unique(value)).map(Self::ControlResponse)
+            }
+            Some("control_cancel_request") => {
+                ControlCancelRequest::try_from(Unique(value)).map(Self::ControlCancelRequest)
+            }
+            Some(kind) if !kind.is_empty() => Ok(Self::Unknown(value)),
+            _ => Err(Self::Error::custom("expected a string message `type`")),
         }
     }
 }
 
-/// System initialization message.
-///
-/// Sent at the start of a session with configuration details.
-#[derive(Clone, Debug, Deserialize)]
-pub struct SystemMessage {
-    /// Message subtype (e.g., `"init"`).
-    pub subtype: String,
-    /// Current working directory.
-    pub cwd: String,
-    /// Available tools.
-    pub tools: Vec<String>,
-    /// Configured MCP servers.
-    #[serde(default)]
-    pub mcp_servers: Vec<McpServerStatus>,
-    /// Model identifier.
-    pub model: String,
-    /// Permission mode.
-    #[serde(rename = "permissionMode")]
-    pub permission_mode: String,
-    /// Available slash commands.
-    #[serde(default)]
-    pub slash_commands: Vec<String>,
-    /// API key source.
-    #[serde(rename = "apiKeySource")]
-    pub api_key_source: String,
-    /// CLI version.
-    pub claude_code_version: String,
-    /// Output style.
-    pub output_style: String,
-    /// Available agents.
-    #[serde(default)]
-    pub agents: Vec<String>,
-    /// Available skills.
-    #[serde(default)]
-    pub skills: Vec<String>,
-    /// Names of loaded plugins.
-    #[serde(default, deserialize_with = "plugin_names")]
-    pub plugins: Vec<String>,
-    /// Session metadata.
+/// An observed transition for a particular input command.
+#[derive(Debug, Deserialize)]
+pub struct CommandLifecycle {
+    /// UUID supplied with the input, distinct from the event's UUID.
+    pub command_uuid: String,
+    /// State reported by the process.
+    pub state: CommandState,
+    /// Session and event identifiers.
     #[serde(flatten)]
     pub envelope: Envelope,
+    /// Additional state information, including future state payloads.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-/// Plugin entry in an initialization message.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Plugin {
-    /// Bare plugin name.
-    Name(String),
-    /// Plugin metadata.
-    Details {
-        /// Name of the loaded plugin.
-        name: String,
-    },
+/// Native command lifecycle, independent of model and turn completion.
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandState {
+    /// Accepted into the queue.
+    Queued,
+    /// Started processing.
+    Started,
+    /// Finished processing.
+    Completed,
+    /// Cancelled by the CLI.
+    Cancelled,
+    /// State not recognized by this decoder.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
-/// Extracts plugin names from either supported wire representation.
-fn plugin_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    let plugins = Vec::<Plugin>::deserialize(deserializer)?;
-    Ok(plugins
-        .into_iter()
-        .map(|plugin| match plugin {
-            Plugin::Name(name) | Plugin::Details { name } => name,
-        })
-        .collect())
+/// Rate-limit update independent of turn completion.
+#[derive(Debug, Deserialize)]
+pub struct RateLimitEvent {
+    /// Current limits and warning details.
+    pub rate_limit_info: RateLimitInfo,
+    /// Associated session when provided.
+    pub session_id: Option<String>,
+    /// Event identifier when provided.
+    pub uuid: Option<String>,
 }
 
-/// MCP server status in system init.
-#[derive(Clone, Debug, Deserialize)]
-pub struct McpServerStatus {
-    /// Server name.
-    pub name: String,
-    /// Connection status.
+/// Quota metadata reported by the CLI.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitInfo {
+    /// Native status, including unfamiliar values.
     pub status: String,
+    /// Reset time in Unix seconds.
+    #[serde(alias = "resets_at")]
+    pub resets_at: Option<i64>,
+    /// Applicable limit window.
+    #[serde(alias = "rate_limit_type")]
+    pub rate_limit_type: Option<String>,
+    /// Fraction used, when reported.
+    pub utilization: Option<f64>,
+    /// Other limits and overage details.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-/// Wrapped Anthropic streaming event.
-///
-/// Emitted with `--include-partial-messages`.
+/// A wrapped incremental API event.
 #[derive(Debug, Deserialize)]
 pub struct StreamEventMessage {
-    /// The Anthropic streaming event.
+    /// Event with any associated content block index.
     pub event: StreamEvent,
-    /// Session metadata.
+    /// API message being updated, if supplied on the wrapper.
+    pub api_message_id: Option<String>,
+    /// Session and causal identifiers.
     #[serde(flatten)]
     pub envelope: Envelope,
 }
 
-/// Assistant response with session metadata.
+/// Complete assistant output, possibly before the last streaming event.
 #[derive(Debug, Deserialize)]
 pub struct AssistantMessage {
-    /// The complete Anthropic message.
+    /// The CLI may not know the final stop reason yet.
     pub message: StreamingMessage,
     /// CLI error category, if the request failed.
     pub error: Option<String>,
-    /// Session metadata.
+    /// Partial output retained after interruption.
+    #[serde(default)]
+    pub aborted: bool,
+    /// Session and causal identifiers.
     #[serde(flatten)]
     pub envelope: Envelope,
 }
 
-/// Echoed user message or tool result.
+/// A user-role message is not necessarily human input.
 #[derive(Clone, Debug, Deserialize)]
 pub struct UserMessage {
-    /// The user message content.
+    /// User-role message content.
     pub message: Message,
-    /// Session metadata.
+    /// Whether the CLI replayed a submitted prompt.
+    #[serde(default, rename = "isReplay")]
+    pub is_replay: bool,
+    /// Whether the CLI synthesized this message.
+    #[serde(default, rename = "isSynthetic")]
+    pub is_synthetic: bool,
+    /// Tool-specific structured result accompanying the message.
+    pub tool_use_result: Option<Value>,
+    /// Execution and permission details for individual results.
+    pub tool_result_meta: Option<Value>,
+    /// Session and causal identifiers.
     #[serde(flatten)]
     pub envelope: Envelope,
-    /// Tool-specific metadata accompanying a tool result.
-    pub tool_use_result: Option<Value>,
 }
 
-/// Final result of a conversation turn.
+impl UserMessage {
+    /// Iterates over tool results without treating their text as user input.
+    pub fn tool_results(&self) -> impl Iterator<Item = &ToolResult> {
+        self.message.content.iter().filter_map(|block| match block {
+            Content::ToolResult(result) => Some(result),
+            _ => None,
+        })
+    }
+}
+
+/// Final result of one turn, which can include unsuccessful tool calls.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ResultMessage {
     /// Result subtype (`"success"`, `"error_max_turns"`, etc.).
@@ -331,37 +456,80 @@ pub struct ResultMessage {
     pub errors: Vec<String>,
     /// HTTP status of the API error that ended the turn, if available.
     pub api_error_status: Option<u16>,
+    /// Reason model generation stopped, if known.
+    pub stop_reason: Option<StopReason>,
+    /// CLI termination category, independent of the model stop reason.
+    pub terminal_reason: Option<String>,
+    /// Turn index within this invocation.
+    pub result_index: Option<u64>,
+    /// Reported queue count, not a guarantee of quiescence.
+    pub queued_turn_count: Option<u64>,
     /// Total duration in milliseconds.
     pub duration_ms: u64,
     /// API call duration in milliseconds.
     #[serde(default)]
     pub duration_api_ms: u64,
-    /// Number of conversation turns.
+    /// Number of model turns.
     #[serde(default)]
     pub num_turns: u32,
     /// Final text result.
     pub result: Option<String>,
-    /// Total cost in USD.
-    #[serde(default)]
-    pub total_cost_usd: f64,
-    /// Token usage statistics.
-    pub usage: ResultUsage,
-    /// Per-model usage breakdown.
+    /// Structured result if requested by the caller.
+    pub structured_output: Option<Value>,
+    /// CLI-reported USD cost, not a statement of subscription charges.
+    pub total_cost_usd: Option<f64>,
+    /// Token usage when measured.
+    pub usage: Option<ResultUsage>,
+    /// Per-model accounting keyed by the native model identifier.
     #[serde(default, rename = "modelUsage")]
-    pub model_usage: serde_json::Map<String, Value>,
-    /// Permission denials during this turn.
+    pub model_usage: BTreeMap<String, ModelUsage>,
+    /// Tools denied during the turn.
     #[serde(default)]
-    pub permission_denials: Vec<Value>,
-    /// Session metadata.
+    pub permission_denials: Vec<PermissionDenial>,
+    /// Session and causal identifiers.
     #[serde(flatten)]
     pub envelope: Envelope,
 }
 
 impl ResultMessage {
-    /// Checks for a failed API request or a turn that ended in an error subtype.
+    /// Checks both the result flag and the result subtype.
     pub fn is_error(&self) -> bool {
         self.is_error || self.subtype != "success"
     }
+}
+
+/// Native accounting for a single model.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    /// Input tokens consumed.
+    pub input_tokens: Option<u64>,
+    /// Output tokens generated.
+    pub output_tokens: Option<u64>,
+    /// Input tokens retrieved from cache.
+    pub cache_read_input_tokens: Option<u64>,
+    /// Tokens written to the cache.
+    pub cache_creation_input_tokens: Option<u64>,
+    /// CLI-reported USD cost for this model.
+    #[serde(rename = "costUSD")]
+    pub cost_usd: Option<f64>,
+    /// Other native counters and model metadata.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A denied tool invocation reported in a turn result.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PermissionDenial {
+    /// Denied tool.
+    pub tool_name: String,
+    /// Call associated with this denial.
+    pub tool_use_id: String,
+    /// Original arguments, when available.
+    pub tool_input: Option<Value>,
+    /// Additional denial metadata.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// The CLI emits both absent and null values for unavailable usage data.
@@ -373,7 +541,7 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Token usage statistics in result message.
+/// Token usage statistics in a result message.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ResultUsage {
     /// Input tokens.
@@ -402,23 +570,26 @@ pub struct ResultUsage {
 /// Cache creation breakdown.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CacheCreation {
-    /// Tokens in 1-hour ephemeral cache.
+    /// Tokens in one-hour ephemeral cache.
     #[serde(default)]
     pub ephemeral_1h_input_tokens: u32,
-    /// Tokens in 5-minute ephemeral cache.
+    /// Tokens in five-minute ephemeral cache.
     #[serde(default)]
     pub ephemeral_5m_input_tokens: u32,
 }
 
-/// User message for `--input-format stream-json`, one per line on stdin.
+/// A user prompt sent on stdin. The CLI owns the conversation history.
 #[derive(Clone, Serialize)]
 pub struct InputMessage {
-    /// Message type (always `"user"`).
+    /// Message type (always `user`).
     #[serde(rename = "type")]
     message_type: &'static str,
+    /// Caller-supplied command UUID for replay and lifecycle correlation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
     /// Parent tool use ID, or `null` for a top-level user message.
     pub parent_tool_use_id: Option<String>,
-    /// The message content.
+    /// Ordered content blocks.
     pub message: Message,
 }
 
@@ -431,17 +602,14 @@ impl fmt::Debug for InputMessage {
 impl InputMessage {
     /// Creates a text input message.
     pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            message_type: "user",
-            parent_tool_use_id: None,
-            message: Message::from_text(Role::User, text),
-        }
+        Self::with_content(vec![Content::from_text(text)])
     }
 
     /// Creates an input message with custom content blocks.
     pub fn with_content(content: Vec<Content>) -> Self {
         Self {
             message_type: "user",
+            uuid: None,
             parent_tool_use_id: None,
             message: Message {
                 role: Role::User,
@@ -449,320 +617,17 @@ impl InputMessage {
             },
         }
     }
-}
 
-/// Offline fixtures for CLI envelopes, turns and process failures.
-#[cfg(test)]
-mod tests {
-    #[cfg(unix)]
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{ExitStatus, Output};
-
-    use serde_json::{Value, json};
-
-    use super::{InputMessage, OutputMessage, RunError, parse_line, parse_output};
-    use crate::anthropic::{Content, StreamEvent};
-
-    /// Constructs captured CLI output from newline-delimited messages.
-    fn output(messages: &[Value]) -> Output {
-        let mut stdout = Vec::new();
-        for message in messages {
-            serde_json::to_writer(&mut stdout, message).expect("serialize fixture");
-            stdout.extend_from_slice(b"\r\n");
-        }
-        Output {
-            status: ExitStatus::default(),
-            stdout,
-            stderr: Vec::new(),
-        }
+    /// Attaches a fresh UUID supplied by the host. Never reuse a command ID.
+    pub fn with_uuid(mut self, uuid: impl ToString) -> Self {
+        self.uuid = Some(uuid.to_string());
+        self
     }
 
-    /// Builds a successful result for a single turn.
-    fn result() -> Value {
-        json!({
-            "type": "result", "subtype": "success", "is_error": false,
-            "session_id": "session", "uuid": "result", "duration_ms": 42,
-            "usage": {}, "result": "hello"
-        })
-    }
-
-    /// Checks initialization with both plugin names and plugin metadata.
-    #[test]
-    fn parse_system_init() {
-        let json = r#"{
-            "type": "system",
-            "subtype": "init",
-            "cwd": "/home/user/project",
-            "session_id": "6484002d-24fe-4f95-ad4b-6bf7130f1fcb",
-            "tools": ["Bash", "Read", "Write"],
-            "mcp_servers": [],
-            "model": "claude-opus-4-5-20251101",
-            "permissionMode": "default",
-            "slash_commands": ["commit"],
-            "apiKeySource": "none",
-            "claude_code_version": "2.1.17",
-            "output_style": "default",
-            "agents": [],
-            "skills": [],
-            "plugins": ["legacy", {"name": "review", "path": "/plugins/review"}],
-            "uuid": "f34a0e91-06ae-426c-9e5c-317a7572ff29"
-        }"#;
-
-        let msg: OutputMessage = serde_json::from_str(json).expect("parse");
-        match msg {
-            OutputMessage::System(sys) => {
-                assert_eq!(sys.subtype, "init");
-                assert_eq!(sys.cwd, "/home/user/project");
-                assert_eq!(sys.tools, vec!["Bash", "Read", "Write"]);
-                assert_eq!(sys.model, "claude-opus-4-5-20251101");
-                assert_eq!(sys.permission_mode, "default");
-                assert_eq!(sys.plugins, ["legacy", "review"]);
-            }
-            _ => panic!("expected System variant"),
-        }
-    }
-
-    /// Extracts usage statistics from the turn result.
-    #[test]
-    fn parse_result_success() {
-        let json = r#"{
-            "type": "result",
-            "subtype": "success",
-            "is_error": false,
-            "duration_ms": 2633,
-            "duration_api_ms": 2600,
-            "num_turns": 1,
-            "result": "hello",
-            "session_id": "6484002d-24fe-4f95-ad4b-6bf7130f1fcb",
-            "total_cost_usd": 0.12779625,
-            "usage": {
-                "input_tokens": 3,
-                "cache_creation_input_tokens": 20429,
-                "cache_read_input_tokens": 0,
-                "output_tokens": 4,
-                "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
-                "service_tier": "standard",
-                "cache_creation": {
-                    "ephemeral_1h_input_tokens": 0,
-                    "ephemeral_5m_input_tokens": 20429
-                }
-            },
-            "modelUsage": {},
-            "permission_denials": [],
-            "uuid": "4e5d6b84-6129-47b3-bba6-fdb375aa7b3d"
-        }"#;
-
-        let msg: OutputMessage = serde_json::from_str(json).expect("parse");
-        match msg {
-            OutputMessage::Result(res) => {
-                assert_eq!(res.subtype, "success");
-                assert!(!res.is_error());
-                assert_eq!(res.duration_ms, 2633);
-                assert_eq!(res.result, Some("hello".to_string()));
-                assert_eq!(res.usage.input_tokens, 3);
-                assert_eq!(res.usage.cache_creation_input_tokens, 20429);
-            }
-            _ => panic!("expected Result variant"),
-        }
-    }
-
-    /// Unavailable accounting details must not invalidate a completed turn.
-    #[test]
-    fn accepts_nullable_usage_details() {
-        let mut turn = result();
-        turn["usage"] = json!({
-            "input_tokens": 9, "output_tokens": 3,
-            "cache_creation_input_tokens": null, "cache_read_input_tokens": null,
-            "server_tool_use": null, "service_tier": null, "cache_creation": null,
-        });
-        parse_output(&output(&[turn])).expect("completed turn");
-    }
-
-    /// Retains the assistant error category separately from message content.
-    #[test]
-    fn parse_assistant_error() {
-        let json = r#"{
-            "type": "assistant",
-            "error": "authentication_failed",
-            "message": {
-                "model": "claude-opus-4-5-20251101",
-                "id": "msg_016erzjGS5oTB6Q8uohJEpAs",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "text", "text": "Authentication failed"}],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": {
-                    "input_tokens": 3,
-                    "output_tokens": 1
-                }
-            },
-            "parent_tool_use_id": null,
-            "session_id": "6484002d-24fe-4f95-ad4b-6bf7130f1fcb",
-            "uuid": "9e40ea6e-9f3e-43e1-a6c0-59e9de6c347f"
-        }"#;
-
-        let msg: OutputMessage = serde_json::from_str(json).expect("parse");
-        match msg {
-            OutputMessage::Assistant(asst) => {
-                assert_eq!(asst.error.as_deref(), Some("authentication_failed"));
-                assert_eq!(asst.message.content.len(), 1);
-                assert!(asst.envelope.parent_tool_use_id.is_none());
-            }
-            _ => panic!("expected Assistant variant"),
-        }
-    }
-
-    /// Writes a top-level user message without logging its text.
-    #[test]
-    fn serialize_input_text() {
-        let input = InputMessage::text("hello world");
-        let json = serde_json::to_value(&input).expect("serialize");
-
-        assert!(!format!("{input:?}").contains("hello world"));
-        assert_eq!(json.get("parent_tool_use_id"), Some(&Value::Null));
-        assert_eq!(json["type"], "user");
-        assert_eq!(json["message"]["role"], "user");
-        assert_eq!(json["message"]["content"][0]["type"], "text");
-        assert_eq!(json["message"]["content"][0]["text"], "hello world");
-    }
-
-    /// Preserves auxiliary messages before, between and after typed messages.
-    #[test]
-    fn parse_turn_with_notifications() {
-        let status = json!({"type":"system", "subtype":"status", "status":"compacting"});
-        let limit = json!({"type":"rate_limit_event", "rate_limit_info":{"status":"allowed"}});
-        let suggestion = json!({"type":"prompt_suggestion", "suggestion":"Continue"});
-        let captured = output(&[
-            status.clone(),
-            json!({
-                "type": "stream_event", "session_id": "session", "uuid": "start",
-                "event": {"type": "message_stop"}
-            }),
-            json!({
-                "type": "assistant", "session_id": "session", "uuid": "assistant",
-                "message": {
-                    "type": "message", "role": "assistant", "id": "msg_1", "model": "opus",
-                    "content": [{
-                        "type": "tool_use", "id": "toolu_1", "name": "Read",
-                        "input": {"file_path": "/tmp/hello.txt"}, "caller": {"type": "direct"}
-                    }],
-                    "stop_reason": null, "stop_sequence": null, "stop_details": null,
-                    "usage": {"input_tokens": 3, "output_tokens": 1}
-                }
-            }),
-            limit.clone(),
-            json!({
-                "type": "user", "session_id": "session", "uuid": "user",
-                "message": {"role": "user", "content": [{
-                    "type": "tool_result", "tool_use_id": "toolu_1", "content": "hello"
-                }]},
-                "tool_use_result": {"type": "text", "file": {"filePath": "/tmp/hello.txt"}}
-            }),
-            result(),
-            suggestion.clone(),
-        ]);
-        let messages = parse_output(&captured).expect("complete turn");
-        let [
-            OutputMessage::Unknown(first),
-            OutputMessage::StreamEvent(event),
-            OutputMessage::Assistant(assistant),
-            OutputMessage::Unknown(middle),
-            OutputMessage::User(user),
-            OutputMessage::Result(_),
-            OutputMessage::Unknown(last),
-        ] = messages.as_slice()
-        else {
-            panic!("unexpected message sequence");
-        };
-        assert_eq!((first, middle, last), (&status, &limit, &suggestion));
-        assert!(matches!(event.event, StreamEvent::MessageStop));
-        assert!(matches!(
-            assistant.message.content.as_slice(),
-            [Content::ToolUse(_)]
-        ));
-        assert!(matches!(
-            user.message.content.as_slice(),
-            [Content::ToolResult(_)]
-        ));
-        assert!(user.tool_use_result.is_some());
-    }
-
-    /// Neither a later notification nor a successful turn erases a failure.
-    #[test]
-    fn detects_both_kinds_of_result_error() {
-        let mut limit = result();
-        limit
-            .as_object_mut()
-            .expect("result object")
-            .remove("result");
-        limit["subtype"] = json!("error_max_turns");
-        limit["errors"] = json!(["turn limit exceeded"]);
-        let error = parse_output(&output(&[limit, result()])).expect_err("failed first turn");
-        assert_eq!(error.to_string(), "claude error: turn limit exceeded");
-        assert!(matches!(error, RunError::ResultError { .. }));
-
-        let mut api = result();
-        api["is_error"] = json!(true);
-        api["result"] = json!("authentication failed");
-        let captured = output(&[api, json!({"type":"system", "subtype":"hook_response"})]);
-        let error = parse_output(&captured).expect_err("API failure");
-        assert_eq!(error.to_string(), "claude error: authentication failed");
-        assert!(!format!("{error:?}").contains("authentication failed"));
-        let RunError::ResultError { messages } = error else {
-            panic!("expected failed result")
-        };
-        assert_eq!(messages.len(), 2);
-    }
-
-    /// Distinguishes process failures from errors reported on stdout.
-    #[cfg(unix)]
-    #[test]
-    fn nonzero_exit_with_and_without_result_error() {
-        let mut failed = output(&[]);
-        failed.status = ExitStatus::from_raw(1 << 8);
-        failed.stderr = b"bad option".to_vec();
-        let Err(RunError::ProcessFailed { stderr, .. }) = parse_output(&failed) else {
-            panic!("expected a process failure");
-        };
-        assert_eq!(stderr, "bad option");
-        let mut api = result();
-        api["is_error"] = json!(true);
-        failed.stdout = output(&[api]).stdout;
-        assert!(matches!(
-            parse_output(&failed),
-            Err(RunError::ResultError { .. })
-        ));
-    }
-
-    /// Does not mistake corrupt known messages or incomplete turns for success.
-    #[test]
-    fn rejects_invalid_and_incomplete_output() {
-        let ambiguous = r#"{"type":"result","subtype":"success","is_error":true,"is_error":false,
-            "duration_ms":1,"usage":{},"session_id":"session","uuid":"event"}"#;
-        assert!(parse_line(ambiguous).expect("nonempty line").is_err());
-        assert!(parse_line(" \r").is_none());
-        assert!(matches!(
-            parse_output(&output(&[])),
-            Err(RunError::NoMessages)
-        ));
-        let notification = json!({"type":"system", "subtype":"future"});
-        assert!(matches!(
-            parse_output(&output(&[notification])),
-            Err(RunError::MissingResult)
-        ));
-        for invalid in [
-            json!({}),
-            json!({"type":42}),
-            json!({"type":"system"}),
-            json!({"type":"system", "subtype":"init"}),
-            json!({"type":"assistant"}),
-            json!({"type":"result", "is_error":true}),
-        ] {
-            assert!(matches!(
-                parse_output(&output(&[invalid, result()])),
-                Err(RunError::Parse(_))
-            ));
-        }
+    /// Encodes a single compact JSON record including its terminating LF.
+    pub fn encode(&self) -> serde_json::Result<String> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
     }
 }

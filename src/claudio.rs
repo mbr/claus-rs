@@ -1,11 +1,32 @@
 //! Builds `claude` commands and parses their output.
 //!
-//! [`CliBuilder`] configures a [`Command`] without spawning it. Use [`protocol`]
-//! to exchange newline-delimited JSON with the process.
+//! [`CliBuilder`] builds an unspawned [`Command`]. The [`protocol`] module
+//! handles newline-delimited JSON.
+//!
+//! # Workspace trust
+//!
+//! Print mode skips the workspace trust dialog. Project hooks and MCP servers
+//! can run before the first tool approval. Start in a trusted directory, check
+//! wrappers for injected plugins, and restrict discovery before spawning:
+//!
+//! - [`CliBuilder::setting_sources`] selects which settings files to load.
+//! - [`CliBuilder::strict_mcp_config`] limits MCP to explicit servers.
+//! - [`CliBuilder::safe_mode`] disables installed plugins and hooks.
+//!
+//! These options are not a sandbox. Managed policy can still apply. Neither
+//! preset uses `--bare`, which changes both discovery and authentication.
 
+pub mod control;
 pub mod protocol;
+pub mod session;
+pub mod system;
+mod unique;
 
-use std::{collections::HashMap, path::PathBuf, process::Command};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use sec::Secret;
 
@@ -35,22 +56,30 @@ pub enum PermissionMode {
     BypassPermissions,
     /// Denies actions that would require a permission prompt.
     DontAsk,
-    /// Requests standard permission prompts even if settings specify another mode.
+    /// Requests standard prompts with `manual`, reported as `default` on the wire.
     Manual,
     /// Explores and plans changes before implementation.
     Plan,
 }
 
 impl PermissionMode {
-    /// Returns the CLI argument value.
-    fn as_str(self) -> &'static str {
+    /// Returns the launch argument, omitting the mode to inherit CLI settings.
+    fn cli_name(&self) -> Option<&str> {
         match self {
-            PermissionMode::Default => "default",
+            Self::Default => None,
+            Self::Manual => Some("manual"),
+            _ => Some(self.control_name()),
+        }
+    }
+
+    /// Returns the mode name used by the control protocol, not the CLI parser.
+    pub(crate) fn control_name(&self) -> &str {
+        match self {
+            PermissionMode::Default | PermissionMode::Manual => "default",
             PermissionMode::AcceptEdits => "acceptEdits",
             PermissionMode::Auto => "auto",
             PermissionMode::BypassPermissions => "bypassPermissions",
             PermissionMode::DontAsk => "dontAsk",
-            PermissionMode::Manual => "manual",
             PermissionMode::Plan => "plan",
         }
     }
@@ -255,9 +284,62 @@ impl HttpMcpServer {
     }
 }
 
+/// Settings files selectable with [`CliBuilder::setting_sources`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingSource {
+    /// User-wide settings.
+    User,
+    /// Shared project settings.
+    Project,
+    /// Local overrides in the project directory.
+    Local,
+}
+
+impl SettingSource {
+    /// Returns the source name accepted by `--setting-sources`.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Project => "project",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// Incompatible launch options detected by [`CliBuilder::try_build`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CliBuildError {
+    /// A non-interactive option was requested outside print mode.
+    #[error("{0} requires --print")]
+    RequiresPrint(&'static str),
+    /// The requested feature needs a stream of input records.
+    #[error("{0} requires --input-format stream-json")]
+    RequiresStreamInput(&'static str),
+    /// The requested feature needs a stream of output records.
+    #[error("{0} requires --output-format stream-json")]
+    RequiresStreamOutput(&'static str),
+    /// Streaming output needs verbose records.
+    #[error("--output-format stream-json requires --verbose")]
+    RequiresVerbose,
+    /// A positional prompt would mix text and streamed input.
+    #[error("send prompts on stdin when using --input-format stream-json")]
+    PositionalPrompt,
+    /// A new session and an existing conversation were both requested.
+    #[cfg(feature = "uuid")]
+    #[error("--session-id and --resume are mutually exclusive")]
+    ConflictingSessionOptions,
+}
+
 /// Builder for constructing a `claude` CLI command.
 #[derive(Clone, Debug, Default)]
 pub struct CliBuilder {
+    /// Executable to use instead of resolving `claude` on `PATH`.
+    executable: Option<PathBuf>,
+    /// Explicit setting sources, comma-separated.
+    setting_sources: Option<String>,
+    /// Whether to disable customizations such as installed plugins.
+    safe_mode: bool,
     /// Session ID of a previous session to resume.
     #[cfg(feature = "uuid")]
     resume: Option<uuid::Uuid>,
@@ -270,7 +352,7 @@ pub struct CliBuilder {
     strict_mcp_config: bool,
     /// Permission mode for tool execution.
     permission_mode: PermissionMode,
-    /// MCP tool name for permission prompts in print mode.
+    /// Permission prompt destination (`stdio` or an MCP tool name).
     permission_prompt_tool: Option<String>,
     /// Output format.
     output_format: OutputFormat,
@@ -302,6 +384,8 @@ pub struct CliBuilder {
     print: bool,
     /// Include partial message chunks in streaming output.
     include_partial_messages: bool,
+    /// Echo user input records on stdout.
+    replay_user_messages: bool,
     /// Disable session persistence (ephemeral session).
     no_session_persistence: bool,
     /// Working directory for the process.
@@ -314,7 +398,16 @@ impl CliBuilder {
         Self::default()
     }
 
-    /// Resumes a previous session by ID.
+    /// Selects the CLI executable. Use an absolute path to pin an installation.
+    pub fn executable(mut self, path: impl Into<PathBuf>) -> Self {
+        self.executable = Some(path.into());
+        self
+    }
+
+    /// Resumes a saved conversation with `--resume` in its working directory.
+    ///
+    /// This loads native session history, not a replay of the last prompt.
+    /// Do not also request a new ID with [`Self::session_id`].
     #[cfg(feature = "uuid")]
     pub fn resume(mut self, session_id: impl Into<uuid::Uuid>) -> Self {
         self.resume = Some(session_id.into());
@@ -344,12 +437,51 @@ impl CliBuilder {
         }
     }
 
-    /// Sets the session ID for a new conversation.
+    /// Configures bidirectional `stream-json` for a persistent agent process.
     ///
-    /// The CLI fails if a session with this ID already exists.
+    /// Pipe stdin and stdout on the returned [`Command`]. Keep stdin open across
+    /// turns, flush each newline-delimited record and service permission requests
+    /// while reading stdout. The CLI can block waiting for the host's decision.
+    /// Routing prompts does not override the CLI's permission mode or tool rules.
+    ///
+    /// This keeps the native system prompt, tools and session persistence. The
+    /// CLI inherits its permission mode from settings unless overridden with
+    /// [`Self::permission_mode`]. Print mode skips the workspace trust dialog;
+    /// restrict discovery before spawning.
+    pub fn streaming() -> Self {
+        Self::new()
+            .print(true)
+            .input_format(InputFormat::StreamJson)
+            .output_format(OutputFormat::StreamJson)
+            .verbose(true)
+            .include_partial_messages(true)
+            .replay_user_messages(true)
+            .permission_prompt_stdio(true)
+    }
+
+    /// Assigns `--session-id` to a new conversation.
+    ///
+    /// The CLI fails if this ID already exists. Use [`Self::resume`] instead
+    /// to continue a saved conversation.
     #[cfg(feature = "uuid")]
     pub fn session_id(mut self, id: impl Into<uuid::Uuid>) -> Self {
         self.session_id = Some(id.into());
+        self
+    }
+
+    /// Limits `--setting-sources` to the selected settings files.
+    ///
+    /// Pass `[]` for an explicit empty list or `[SettingSource::User]` to omit
+    /// project and local settings. This does not disable managed policy or MCP.
+    pub fn setting_sources(mut self, sources: impl IntoIterator<Item = SettingSource>) -> Self {
+        self.setting_sources = Some(join_args(sources.into_iter().map(SettingSource::as_str)));
+        self
+    }
+
+    /// Requests `--safe-mode` to disable customizations, including installed
+    /// plugins, hooks and MCP servers. Built-in tools and plugins remain available.
+    pub fn safe_mode(mut self, enabled: bool) -> Self {
+        self.safe_mode = enabled;
         self
     }
 
@@ -371,12 +503,22 @@ impl CliBuilder {
         self
     }
 
-    /// Sets the MCP tool name for permission prompts.
+    /// Routes print-mode permission prompts to `mcp__<server>__<tool>` or `stdio`.
     ///
-    /// In [`print`](Self::print) mode, routes prompts to `mcp__<server>__<tool>`.
-    /// [`PermissionMode::DontAsk`] denies requests without prompting.
+    /// This replaces any previous route. [`PermissionMode::DontAsk`] denies
+    /// requests that would prompt, regardless of the destination.
     pub fn permission_prompt_tool(mut self, tool_name: impl Into<String>) -> Self {
         self.permission_prompt_tool = Some(tool_name.into());
+        self
+    }
+
+    /// Routes permission prompts to the host or clears the configured route.
+    ///
+    /// `--permission-prompt-tool stdio` requires bidirectional `stream-json`.
+    /// The host must respond to `can_use_tool` requests on stdin. The CLI can
+    /// still allow or deny actions without prompting.
+    pub fn permission_prompt_stdio(mut self, enabled: bool) -> Self {
+        self.permission_prompt_tool = enabled.then(|| "stdio".to_owned());
         self
     }
 
@@ -480,7 +622,7 @@ impl CliBuilder {
         self
     }
 
-    /// Enables print mode (non-interactive, outputs result and exits).
+    /// Enables non-interactive print mode, skipping the workspace trust dialog.
     pub fn print(mut self, enabled: bool) -> Self {
         self.print = enabled;
         self
@@ -494,6 +636,14 @@ impl CliBuilder {
         self
     }
 
+    /// Echoes streamed user input on stdout for acknowledgment, not completion.
+    ///
+    /// Requires `stream-json` in both directions.
+    pub fn replay_user_messages(mut self, enabled: bool) -> Self {
+        self.replay_user_messages = enabled;
+        self
+    }
+
     /// Disables session persistence (ephemeral session).
     ///
     /// Sessions will not be saved to disk and cannot be resumed.
@@ -503,13 +653,86 @@ impl CliBuilder {
         self
     }
 
-    /// Builds the configured command.
+    /// Checks option combinations and builds an unspawned command.
     ///
+    /// Streaming output requires verbose print mode. Streaming input also
+    /// requires streaming output and takes prompts only on stdin. User replay
+    /// and the stdio permission bridge require both streams. With `uuid`,
+    /// `--session-id` and `--resume` are mutually exclusive.
+    ///
+    /// This does not probe the executable, settings or session files. See
+    /// [`Self::build`] for the visibility of command arguments.
+    pub fn try_build(&self) -> Result<Command, CliBuildError> {
+        #[cfg(feature = "uuid")]
+        if self.session_id.is_some() && self.resume.is_some() {
+            return Err(CliBuildError::ConflictingSessionOptions);
+        }
+
+        let stream_input = self.input_format == InputFormat::StreamJson;
+        let stream_output = self.output_format == OutputFormat::StreamJson;
+        if !self.print {
+            for (enabled, flag) in [
+                (stream_input, "--input-format"),
+                (self.output_format != OutputFormat::Text, "--output-format"),
+                (self.include_partial_messages, "--include-partial-messages"),
+                (self.replay_user_messages, "--replay-user-messages"),
+                (
+                    self.permission_prompt_tool.is_some(),
+                    "--permission-prompt-tool",
+                ),
+                (self.max_turns.is_some(), "--max-turns"),
+                (self.max_budget_usd.is_some(), "--max-budget-usd"),
+                (self.no_session_persistence, "--no-session-persistence"),
+            ] {
+                if enabled {
+                    return Err(CliBuildError::RequiresPrint(flag));
+                }
+            }
+        }
+        if stream_input && self.prompt.is_some() {
+            return Err(CliBuildError::PositionalPrompt);
+        }
+        if !stream_input && self.replay_user_messages {
+            return Err(CliBuildError::RequiresStreamInput("--replay-user-messages"));
+        }
+        if !stream_input && self.permission_prompt_tool.as_deref() == Some("stdio") {
+            return Err(CliBuildError::RequiresStreamInput(
+                "--permission-prompt-tool stdio",
+            ));
+        }
+        if !stream_output && stream_input {
+            return Err(CliBuildError::RequiresStreamOutput(
+                "--input-format stream-json",
+            ));
+        }
+        if !stream_output && self.include_partial_messages {
+            return Err(CliBuildError::RequiresStreamOutput(
+                "--include-partial-messages",
+            ));
+        }
+        if stream_output && !self.verbose {
+            return Err(CliBuildError::RequiresVerbose);
+        }
+        Ok(self.build())
+    }
+
+    /// Builds an unspawned command without checking option combinations.
+    ///
+    /// Prefer [`Self::try_build`] to catch conflicts before starting the CLI.
     /// Prompts and MCP configuration, including credentials, appear in the
     /// returned [`Command`]'s arguments. They may be visible in process listings
     /// and debug output. Prefer stdin for sensitive prompts.
     pub fn build(&self) -> Command {
-        let mut cmd = Command::new("claude");
+        let executable = self.executable.as_deref().unwrap_or(Path::new("claude"));
+        let mut cmd = Command::new(executable);
+
+        if let Some(sources) = &self.setting_sources {
+            cmd.arg("--setting-sources").arg(sources);
+        }
+
+        if self.safe_mode {
+            cmd.arg("--safe-mode");
+        }
 
         if self.verbose {
             cmd.arg("--verbose");
@@ -546,9 +769,8 @@ impl CliBuilder {
             cmd.arg("--strict-mcp-config");
         }
 
-        if self.permission_mode != PermissionMode::Default {
-            cmd.arg("--permission-mode")
-                .arg(self.permission_mode.as_str());
+        if let Some(mode) = self.permission_mode.cli_name() {
+            cmd.arg("--permission-mode").arg(mode);
         }
 
         if let Some(tool_name) = &self.permission_prompt_tool {
@@ -600,6 +822,10 @@ impl CliBuilder {
             cmd.arg("--include-partial-messages");
         }
 
+        if self.replay_user_messages {
+            cmd.arg("--replay-user-messages");
+        }
+
         if self.no_session_persistence {
             cmd.arg("--no-session-persistence");
         }
@@ -625,7 +851,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CliBuilder, HttpMcpServer, InputFormat, PermissionMode, StdioMcpServer,
+        CliBuildError, CliBuilder, HttpMcpServer, InputFormat, OutputFormat, PermissionMode,
+        SettingSource, StdioMcpServer,
         protocol::{OutputMessage, parse_output},
     };
 
@@ -645,7 +872,7 @@ mod tests {
     /// Checks the arguments that constrain a headless run.
     #[test]
     fn headless_preset() {
-        let cmd = CliBuilder::headless().build();
+        let cmd = CliBuilder::headless().try_build().expect("headless preset");
         let args = args(&cmd);
         for flag in [
             "-p",
@@ -665,36 +892,134 @@ mod tests {
         }
     }
 
-    /// Routes permission prompts to an MCP tool without a special mode.
+    /// Requests only the flags needed for a host-driven persistent session.
+    #[test]
+    fn streaming_preset() {
+        let cmd = CliBuilder::streaming()
+            .executable("/opt/bin/claude")
+            .try_build()
+            .expect("streaming preset");
+        assert_eq!(cmd.get_program(), "/opt/bin/claude");
+        assert_eq!(
+            args(&cmd),
+            [
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--permission-prompt-tool",
+                "stdio",
+                "-p",
+                "--include-partial-messages",
+                "--replay-user-messages",
+            ]
+        );
+    }
+
+    /// Overrides the prompt route independently of the permission mode.
     #[test]
     fn streaming_session_with_permission_prompts() {
-        let cmd = CliBuilder::headless()
-            .input_format(InputFormat::StreamJson)
+        let cmd = CliBuilder::streaming()
             .permission_mode(PermissionMode::Manual)
             .permission_prompt_tool("mcp__policy__approve")
-            .include_partial_messages(true)
-            .build();
-
+            .try_build()
+            .expect("MCP approval route");
         let args = args(&cmd);
-        assert!(args.contains(&"--include-partial-messages"));
+        assert!(!args.contains(&"stdio"));
         for pair in [
-            ["--input-format", "stream-json"],
             ["--permission-mode", "manual"],
             ["--permission-prompt-tool", "mcp__policy__approve"],
         ] {
             assert!(args.windows(2).any(|args| args == pair), "missing {pair:?}");
         }
+        assert_eq!(PermissionMode::Manual.control_name(), "default");
+        assert_eq!(PermissionMode::Default.control_name(), "default");
+        assert_eq!(PermissionMode::Auto.control_name(), "auto");
     }
 
-    /// Passes a caller-supplied session ID to the CLI.
+    /// Distinguishes an empty settings allowlist from CLI defaults.
+    #[test]
+    fn discovery_restrictions() {
+        let cmd = CliBuilder::new()
+            .setting_sources([])
+            .safe_mode(true)
+            .strict_mcp_config(true)
+            .try_build()
+            .expect("restricted discovery");
+        assert_eq!(
+            args(&cmd),
+            [
+                "--setting-sources",
+                "",
+                "--safe-mode",
+                "--strict-mcp-config"
+            ]
+        );
+        let cmd = CliBuilder::new()
+            .setting_sources([SettingSource::User, SettingSource::Project])
+            .build();
+        assert_eq!(args(&cmd), ["--setting-sources", "user,project"]);
+    }
+
+    /// Rejects inconsistent streaming options before spawning a process.
+    #[test]
+    fn invalid_streaming_combinations() {
+        let stream = CliBuilder::streaming();
+        for (builder, error) in [
+            (
+                stream.clone().print(false),
+                CliBuildError::RequiresPrint("--input-format"),
+            ),
+            (
+                stream.clone().verbose(false),
+                CliBuildError::RequiresVerbose,
+            ),
+            (
+                stream.clone().prompt("hello"),
+                CliBuildError::PositionalPrompt,
+            ),
+            (
+                stream.clone().input_format(InputFormat::Text),
+                CliBuildError::RequiresStreamInput("--replay-user-messages"),
+            ),
+            (
+                stream.output_format(OutputFormat::Json),
+                CliBuildError::RequiresStreamOutput("--input-format stream-json"),
+            ),
+            (
+                CliBuilder::headless().permission_prompt_stdio(true),
+                CliBuildError::RequiresStreamInput("--permission-prompt-tool stdio"),
+            ),
+            (
+                CliBuilder::new().print(true).include_partial_messages(true),
+                CliBuildError::RequiresStreamOutput("--include-partial-messages"),
+            ),
+        ] {
+            assert_eq!(builder.try_build().expect_err("invalid options"), error);
+        }
+    }
+
+    /// Distinguishes assigning a new session ID from resuming one.
     #[cfg(feature = "uuid")]
     #[test]
     fn session_id_argument() {
         let id = "550e8400-e29b-41d4-a716-446655440000";
-        let cmd = CliBuilder::new()
-            .session_id(uuid::Uuid::parse_str(id).expect("valid UUID"))
-            .build();
-        assert_eq!(args(&cmd), ["--session-id", id]);
+        let uuid = uuid::Uuid::parse_str(id).expect("valid UUID");
+        let new = CliBuilder::new().session_id(uuid);
+        let resume = CliBuilder::new().resume(uuid);
+        assert_eq!(
+            args(&new.try_build().expect("new session")),
+            ["--session-id", id]
+        );
+        assert_eq!(
+            args(&resume.try_build().expect("existing session")),
+            ["--resume", id]
+        );
+        assert_eq!(
+            new.resume(uuid).try_build().expect_err("conflicting flags"),
+            CliBuildError::ConflictingSessionOptions
+        );
     }
 
     /// Keeps option-like prompts separate from variadic arguments.

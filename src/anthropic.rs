@@ -508,6 +508,19 @@ impl Content {
         }
     }
 
+    /// Creates an image block from a media type and already encoded base64.
+    pub fn from_base64_image(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        let source = Map::from_iter([
+            ("type".to_owned(), Value::String("base64".to_owned())),
+            ("media_type".to_owned(), Value::String(media_type.into())),
+            ("data".to_owned(), Value::String(data.into())),
+        ]);
+        Self::Image {
+            source: Some(source),
+            extra: Map::new(),
+        }
+    }
+
     /// Borrows the text of a [`Content::Text`] block.
     pub fn as_text(&self) -> Option<&str> {
         match self {

@@ -1,6 +1,6 @@
 # claus
 
-`claus` builds requests for [Anthropic's Messages API](https://platform.claude.com/docs/en/api/messages/create) and parses responses, including streaming events. It does not open a connection. Use your own HTTP transport or enable a `reqwest` adapter.
+`claus` is a sans-I/O Rust library for [Anthropic's Messages API](https://platform.claude.com/docs/en/api/messages/create) and the `claude` CLI. Build HTTP requests and decode responses, or run a [persistent CLI session](#persistent-cli-sessions) over bidirectional `stream-json`. You own the HTTP transport or child process.
 
 ```sh
 cargo add claus
@@ -57,7 +57,7 @@ For streaming, set [`MessagesRequestBuilder::stream`] and pass each server-sent 
 
 ## CLI protocol
 
-[`claudio::CliBuilder`] builds a `std::process::Command` for the separately installed `claude` executable. Calling `output()` runs it. Use [`claudio::protocol::parse_output`] to check the completed run or [`claudio::protocol::parse_line`] for live output.
+[`claudio::CliBuilder`] builds a `std::process::Command` for the separately installed `claude` executable. Calling `output()` runs it. The `headless()` preset restricts the run to one turn, disables built-in tools and session persistence, and denies actions requiring a prompt. [`claudio::protocol::parse_output`] checks the exit status and all turn results, including when notifications follow the last result.
 
 ```rust,no_run
 use claus::claudio::{CliBuilder, protocol::{OutputMessage, parse_output}};
@@ -77,6 +77,64 @@ To inspect a stream from the shell:
 cargo install claus --features cli --bin claus-pretty-print
 claude -p --verbose --output-format stream-json --include-partial-messages 'What is 2 + 2?' | claus-pretty-print
 ```
+
+The printer displays top-level assistant text once and summarizes other records. It omits thinking, signatures, permission arguments, replayed prompts and tool payloads. Treat the displayed text as private. It exits unsuccessfully on invalid input, a failed turn or an incomplete capture.
+
+## Persistent CLI sessions
+
+Use [`claudio::CliBuilder::streaming`] for a long-lived agent. The preset enables partial messages, user replay and the stdio permission bridge. It leaves the native system prompt, persistence, tools and turn budget alone. The CLI handles authentication, model calls, tools, compaction and session storage. You do not need a separate HTTP client or SDK.
+
+**Before spawning:** print mode can run project hooks and MCP servers without a trust dialog. Use a trusted working directory. Check wrappers for injected plugins or pin an executable with `executable(path)`. `setting_sources([])` excludes user, project and local settings; `strict_mcp_config(true)` restricts MCP to explicitly supplied servers. `safe_mode(true)` disables customizations including installed plugins and hooks, but built-ins and managed policy still apply. None of these options is a sandbox. The permission bridge only routes prompts: existing rules can still allow or deny an action without asking the host.
+
+```rust
+use claus::claudio::{
+    CliBuilder, PermissionMode,
+    control::{Decision, HostRequest},
+    protocol::{InputMessage, Record},
+    session::{Event, Session},
+};
+
+let command = CliBuilder::streaming()
+    .permission_mode(PermissionMode::Manual)
+    .safe_mode(true)
+    .setting_sources([])
+    .strict_mcp_config(true)
+    .try_build()?;
+
+let mut session = Session::default();
+let init = session.request(HostRequest::Initialize)?;
+// Write init.line to the child's stdin. Keep the pipe open across turns.
+assert!(init.line.ends_with('\n'));
+
+// Call for each complete stdout line. Write and flush each returned record.
+let mut on_line = |line: &[u8]| -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let record = Record::decode(line)?;
+    let outbound = match session.receive(&record.message)? {
+        Event::Replied { request_id, .. } if request_id == init.request_id => {
+            let prompt = InputMessage::text("Name a color.")
+                .with_uuid("da0573ad-d74d-4066-af5e-14adea53be5b");
+            Some(prompt.encode()?)
+        }
+        Event::Requested(pending) if pending.is_permission() => {
+            Some(session.answer(&pending, Decision::Deny { message: "Not approved.".into() })?)
+        }
+        Event::Requested(pending) => Some(session.reject(&pending, "Unsupported request")?),
+        _ => None,
+    };
+    Ok(outbound)
+};
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Run `cargo run --example persistent` in a trusted, disposable checkout for a complete two-turn example. It uses the authenticated CLI, can incur charges, and asks the model to try a write. The host denies all permission prompts. For a real approval UI, inspect the [`claudio::control::CanUseTool`] request, then supply the exact approved arguments to `Decision::AllowOnce`. Never treat permission suggestions as grants. A successful control exchange can be a denial; a successful turn can include failed tools.
+
+Keep one [`claudio::session::Session`] per process. Bound and frame stdout in the host, drain stderr separately, and keep servicing incoming requests while waiting for replies. Control IDs are independent of command, session, event, API message and tool-use IDs. The helper reserves the `claus:` prefix for its own requests. Out-of-order replies are normal. Withdraw cancelled prompts from the UI; `disconnect()` invalidates handles and reports unresolved requests. On uncertain writes, do not automatically resend prompts.
+
+Use a fresh command UUID per prompt, even for identical text. A local write, admission, user replay, model stop, turn result, lifecycle completion and process exit are distinct. A complete assistant block may precede the last delta events. Render either the streamed text or the complete blocks, not both. `HostRequest::Interrupt` acknowledges an interruption, not an empty queue. Check individual command UUIDs rather than inferring readiness from a count. Reported costs are CLI accounting, not necessarily subscription charges.
+
+With the `uuid` feature, `session_id(id)` assigns a new native session and `resume(id)` opens an existing one in the same working directory. Use a new process and a fresh control helper on resume; send only new input. For offline playback, decode [`claudio::protocol::Record`] without calling `Session::receive`. `record.raw` borrows the exact input bytes, including any line ending. Keep transcripts, detailed parse errors and control payloads out of logs.
+
+The control protocol is version-sensitive. Checked against `claude` `2.1.299` using isolated, scripted model responses. `./test.sh` replays sanitized fixtures offline. The library does not implement hook callbacks, embedded MCP servers, runtime server changes, session-file parsing, process supervision or reconnect policy.
 
 ## Features
 
@@ -98,6 +156,13 @@ cargo run --example simple_chat --features reqwest-blocking -- config.toml
 cargo run --example streaming --features reqwest -- config.toml
 cargo run --example assistant --features reqwest-blocking -- config.toml
 ```
+
+## Migrating from 0.3
+
+- Use `CliBuilder::try_build()` for checked options. `build()` still returns an unchecked, unspawned command. `PermissionMode::Manual` selects `manual` on the command line; the CLI can report `default`.
+- `OutputMessage` is non-exhaustive. Match `OutputMessage::System(claudio::system::SystemMessage::Init(init))` for initialization fields. Use `Plugin::name()` for both historical and structured entries. Keep a fallback for new and unknown records.
+- Envelope UUIDs, usage and cost can be absent. Model accounting and permission denials now have typed fields. `RunError` retains diagnostic data for explicit inspection instead of printing server or process output.
+- The printer summarizes rather than dumping intermediate tool data. It requires completed turns at EOF.
 
 ## Migrating from 0.2
 
