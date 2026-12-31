@@ -165,23 +165,30 @@ fn identity() -> Result<(), DecodeError> {
     let target = session("/tmp/project");
     let collision = session("/tmp-project");
     assert_eq!(target.transcript(), collision.transcript());
-    let verified = |session: &Session, log: &str, agent| -> Result<bool, DecodeError> {
-        let mut found = false;
+    let verify = |session: &Session, log: &str, agent| -> Result<Identity, DecodeError> {
+        let mut verifier = session.verifier(agent);
         for line in log.split_inclusive('\n') {
-            match session.identity(&Record::decode(line.as_bytes())?, agent) {
-                Identity::Match => found = true,
-                Identity::Mismatch => return Ok(false),
-                Identity::Inconclusive => {}
-            }
+            verifier.push(line.as_bytes())?;
         }
-        Ok(found)
+        Ok(verifier.finish())
     };
-    assert!(verified(&target, LOG, None)?);
-    assert!(!verified(&target, "", None)?);
-    assert!(!verified(&target, "{\"type\":\"mode\"}\n", None)?);
-    assert!(!verified(&collision, LOG, None)?);
-    let other = format!("{LOG}{{\"type\":\"other\",\"sessionId\":\"different\"}}\n");
-    assert!(!verified(&target, &other, None)?);
+    assert_eq!(verify(&target, LOG, None)?, Identity::Match);
+    assert_eq!(verify(&target, "", None)?, Identity::Inconclusive);
+    assert_eq!(
+        verify(&target, "{\"type\":\"mode\"}\n", None)?,
+        Identity::Inconclusive
+    );
+    assert_eq!(verify(&collision, LOG, None)?, Identity::Mismatch);
+    let mixed = format!("{LOG}{{\"type\":\"other\",\"sessionId\":\"different\"}}\n{LOG}");
+    assert_eq!(verify(&target, &mixed, None)?, Identity::Mismatch);
+    for bad in ["{\n", "{"] {
+        let mut verifier = target.verifier(None);
+        for line in LOG.split_inclusive('\n') {
+            verifier.push(line.as_bytes())?;
+        }
+        assert!(verifier.push(bad.as_bytes()).is_err());
+        assert_eq!(verifier.finish(), Identity::Mismatch);
+    }
     for (name, log) in [
         (
             "subagents/agent-a85da82d4cf6c773a.jsonl",
@@ -195,9 +202,9 @@ fn identity() -> Result<(), DecodeError> {
         let Some(Companion::Transcript(agent)) = Companion::from_path(Path::new(name)) else {
             panic!("expected a transcript");
         };
-        assert!(verified(&target, log, Some(agent))?);
-        assert!(!verified(&target, log, None)?);
-        assert!(!verified(&target, log, Some("wrong"))?);
+        assert_eq!(verify(&target, log, Some(agent))?, Identity::Match);
+        assert_eq!(verify(&target, log, None)?, Identity::Mismatch);
+        assert_eq!(verify(&target, log, Some("wrong"))?, Identity::Mismatch);
     }
     Ok(())
 }

@@ -241,17 +241,50 @@ impl<'a> Companion<'a> {
     }
 }
 
-/// Evidence supplied by a single native record, not by its filename.
+/// Identity evidence from the transcript, never from its filename.
 #[cfg(feature = "uuid")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
 pub enum Identity {
     /// A message explicitly identifies the expected session and writer.
     Match,
-    /// Metadata without sufficient evidence on its own.
+    /// No identifying message was present.
     Inconclusive,
-    /// A conflicting stamp, incomplete message identity or relocation.
+    /// Conflicting, unsupported or malformed data prevents verification.
     Mismatch,
+}
+
+/// Incremental identity check for one transcript. See [`Session::verifier`].
+#[cfg(feature = "uuid")]
+#[must_use]
+pub struct Verifier<'a> {
+    /// Expected session and physical directory.
+    session: &'a Session,
+    /// Expected sidechain writer, if any.
+    agent: Option<&'a str>,
+    /// Accumulated evidence. A mismatch is permanent.
+    identity: Identity,
+}
+
+#[cfg(feature = "uuid")]
+impl Verifier<'_> {
+    /// Decodes one physical line and updates the verdict without retaining it.
+    /// Returned records are provisional until [`Self::finish`]. Any decoding
+    /// error, including an unfinished append, invalidates this pass.
+    pub fn push<'a>(&mut self, line: &'a [u8]) -> Result<Record<'a>, DecodeError> {
+        let record = Record::decode(line).inspect_err(|_| self.identity = Identity::Mismatch)?;
+        let evidence = self.session.identity(&record, self.agent);
+        if self.identity != Identity::Mismatch && evidence != Identity::Inconclusive {
+            self.identity = evidence;
+        }
+        Ok(record)
+    }
+
+    /// Returns the verdict after the caller has reached clean EOF. Discard the
+    /// verifier on read or framing errors rather than accepting a prefix.
+    pub fn finish(self) -> Identity {
+        self.identity
+    }
 }
 
 /// Exact location of one native session, not evidence that the file belongs to it.
@@ -297,10 +330,20 @@ impl Session {
         })
     }
 
+    /// Starts a full transcript check. Pass `None` for the main file or the
+    /// ID from [`Companion::Transcript`] for a sidechain. Feed every line to
+    /// [`Verifier::push`], then require [`Identity::Match`] at EOF.
+    pub fn verifier<'a>(&'a self, agent: Option<&'a str>) -> Verifier<'a> {
+        Verifier {
+            session: self,
+            agent,
+            identity: Identity::Inconclusive,
+        }
+    }
+
     /// Checks one entry against the original directory, UUID and writer.
-    /// Pass `None` for the main file or the ID from [`Companion::Transcript`].
-    /// Require at least one [`Identity::Match`] and no [`Identity::Mismatch`]
-    /// or decoding errors across the entire file. Never stop at the first match.
+    /// A matching entry alone cannot verify a file. Use [`Self::verifier`]
+    /// to check the entire transcript.
     pub fn identity(&self, record: &Record<'_>, agent: Option<&str>) -> Identity {
         let f = &record.fields;
         if f.kind == "relocated"
