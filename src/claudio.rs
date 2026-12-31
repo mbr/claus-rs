@@ -19,6 +19,7 @@
 //! preset uses `--bare`, which changes both discovery and authentication.
 
 pub mod control;
+pub mod native;
 pub mod protocol;
 pub mod system;
 mod unique;
